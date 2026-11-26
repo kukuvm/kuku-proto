@@ -6,6 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntitlementPolicy {
     pub plan_id: String,
@@ -20,6 +24,9 @@ pub struct EntitlementPolicy {
     pub max_desktop_shortcuts: Option<u32>,
     pub max_apk_upload_mb: u32,
     pub allow_cross_device_sync: bool,
+    /// Free users are explicitly allowed to route through customer self-hosted relay nodes without official throttling.
+    #[serde(default = "default_true")]
+    pub allow_self_hosted_relay: bool,
 }
 
 impl Default for EntitlementPolicy {
@@ -44,6 +51,7 @@ impl EntitlementPolicy {
             max_desktop_shortcuts: None,
             max_apk_upload_mb: 4_096,
             allow_cross_device_sync: true,
+            allow_self_hosted_relay: true,
         }
     }
 
@@ -62,6 +70,7 @@ impl EntitlementPolicy {
             max_desktop_shortcuts: Some(2),
             max_apk_upload_mb: 200,
             allow_cross_device_sync: false,
+            allow_self_hosted_relay: true,
         }
     }
 
