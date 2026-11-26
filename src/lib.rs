@@ -6,6 +6,7 @@
 //! 2. `apps/kukuvm` (Apple Silicon Host Agent & Outbound Phone Controller)
 //! 3. `services/KuKu Cloud` (100% Rust Account, Signaling, Relay & Admin Console)
 
+pub mod cloud;
 pub mod policy;
 pub mod url;
 pub mod wire;
@@ -13,6 +14,11 @@ pub mod wire;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use cloud::{
+    CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, CloudLoginRequest, CloudLoginResponse,
+    CloudPolicyRefreshResponse, DeviceMeshLease, MeshDeviceRegistration, MeshNodeSummary,
+    RelaySessionRequest, RelaySessionTicket, SignalEnvelope,
+};
 pub use policy::EntitlementPolicy;
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
@@ -475,5 +481,56 @@ mod tests {
         assert!(!AndroidApkFlavor::Controller.supports_agent_target());
         assert!(!AndroidApkFlavor::Agent.supports_controller_ui());
         assert!(AndroidApkFlavor::Full.supports_controller_ui() && AndroidApkFlavor::Full.supports_agent_target());
+    }
+
+    #[test]
+    fn cloud_mesh_lease_and_relay_ticket_roundtrip() {
+        let lease = DeviceMeshLease {
+            lease_id: "lease-1".into(),
+            user_id: "user-1".into(),
+            email: "player@kukuvm.com".into(),
+            device_id: "dev-mac-1".into(),
+            node_kind: RemoteNodeKind::KukuVmInstance,
+            apk_flavor: None,
+            display_name: "Mac Studio".into(),
+            os_platform: "macos-arm64".into(),
+            public_key_hex: "deadbeef".into(),
+            policy: EntitlementPolicy::pioneer_free(),
+            issued_at_ms: 1_000,
+            expires_at_ms: 1_000 + CLOUD_LEASE_TTL_MS,
+            signature_hex: "sig".into(),
+        };
+        assert!(lease.is_valid_at(2_000));
+        assert!(!lease.is_valid_at(1_000 + CLOUD_LEASE_TTL_MS));
+        assert!(lease.canonical_signing_payload().contains("pioneer_free"));
+
+        let ticket = RelaySessionTicket {
+            session_id: "sess-42".into(),
+            target_device_id: "dev-mac-1".into(),
+            relay_ws_url: "ws://127.0.0.1:17680/v1/relay/sess-42".into(),
+            controller_token: "ctrl".into(),
+            host_token: "host".into(),
+            policy: EntitlementPolicy::narrowed_standard_free(),
+            created_at_ms: 1_000,
+        };
+        assert_eq!(
+            ticket.controller_ws_url(),
+            "ws://127.0.0.1:17680/v1/relay/sess-42?role=controller&token=ctrl"
+        );
+        assert_eq!(
+            ticket.host_ws_url(),
+            "ws://127.0.0.1:17680/v1/relay/sess-42?role=host&token=host"
+        );
+
+        let sig = SignalEnvelope::RelayOpen {
+            session_id: "sess-42".into(),
+            host_device_id: "dev-mac-1".into(),
+            relay_ws_url: ticket.relay_ws_url.clone(),
+            host_token: "host".into(),
+            policy: EntitlementPolicy::pioneer_free(),
+        };
+        let encoded = serde_json::to_string(&sig).unwrap();
+        let decoded: SignalEnvelope = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, sig);
     }
 }
