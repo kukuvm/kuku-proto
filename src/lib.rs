@@ -17,7 +17,9 @@ use thiserror::Error;
 pub use cloud::{
     CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, CloudLoginRequest, CloudLoginResponse,
     CloudPolicyRefreshResponse, DeviceMeshLease, MeshDeviceRegistration, MeshNodeSummary,
-    RelaySessionRequest, RelaySessionTicket, SignalEnvelope,
+    OfficialRelayNodeCert, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership, RelaySessionRequest,
+    RelaySessionTicket, SelfHostedRelayNode, SignalEnvelope, TransportPathKind, hex_decode_vec,
+    hex_encode, hmac_sha256_hex,
 };
 pub use policy::EntitlementPolicy;
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
@@ -512,6 +514,8 @@ mod tests {
             host_token: "host".into(),
             policy: EntitlementPolicy::narrowed_standard_free(),
             created_at_ms: 1_000,
+            relay_node_id: Some("hk-edge-1".into()),
+            official_verified: true,
         };
         assert_eq!(
             ticket.controller_ws_url(),
@@ -528,9 +532,71 @@ mod tests {
             relay_ws_url: ticket.relay_ws_url.clone(),
             host_token: "host".into(),
             policy: EntitlementPolicy::pioneer_free(),
+            is_self_hosted: false,
         };
         let encoded = serde_json::to_string(&sig).unwrap();
         let decoded: SignalEnvelope = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, sig);
+    }
+
+    #[test]
+    fn official_relay_cert_ed25519_verification_and_self_hosted_policy() {
+        use ed25519_dalek::SigningKey;
+
+        let free = EntitlementPolicy::narrowed_standard_free();
+        assert!(free.allow_self_hosted_relay);
+        assert!(EntitlementPolicy::pioneer_free().allow_self_hosted_relay);
+
+        let authority_secret = [7u8; 32];
+        let signing = SigningKey::from_bytes(&authority_secret);
+        let authority_pubkey_hex = hex_encode(&signing.verifying_key().to_bytes());
+        let authority_secret_hex = hex_encode(&authority_secret);
+
+        let mut cert = OfficialRelayNodeCert {
+            node_id: "sg-edge-01".into(),
+            display_name: "Singapore Edge 01".into(),
+            region: "ap-southeast-1".into(),
+            ws_url: "wss://sg-01.relay.kukuplay.example".into(),
+            node_pubkey_hex: hex_encode(&[9u8; 32]),
+            issued_at_ms: 10_000,
+            expires_at_ms: 20_000,
+            signature_hex: String::new(),
+        };
+        cert.sign_with_secret_hex(&authority_secret_hex).unwrap();
+        assert!(cert
+            .verify_with_authority_pubkey(&authority_pubkey_hex, 15_000)
+            .is_ok());
+
+        // Tampered ws_url must be rejected
+        let mut tampered = cert.clone();
+        tampered.ws_url = "wss://evil.example".into();
+        assert!(tampered
+            .verify_with_authority_pubkey(&authority_pubkey_hex, 15_000)
+            .is_err());
+
+        // Expired certificate must be rejected
+        assert!(cert
+            .verify_with_authority_pubkey(&authority_pubkey_hex, 20_000)
+            .is_err());
+
+        // Wrong authority key must be rejected
+        let wrong_pubkey_hex = hex_encode(&SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes());
+        assert!(cert
+            .verify_with_authority_pubkey(&wrong_pubkey_hex, 15_000)
+            .is_err());
+
+        // Self-hosted bridge envelope roundtrips
+        let bridge = SignalEnvelope::EphemeralSelfHostedBridge {
+            target_device_id: "dev-target".into(),
+            session_id: "sess-sh-1".into(),
+            relay_ws_url: "ws://192.168.1.90:17690/v1/relay/sess-sh-1".into(),
+            host_token: "custom-secret".into(),
+        };
+        let json = serde_json::to_string(&bridge).unwrap();
+        assert_eq!(serde_json::from_str::<SignalEnvelope>(&json).unwrap(), bridge);
+
+        let mac = hmac_sha256_hex(b"node-secret", b"payload-v1");
+        assert_eq!(mac.len(), 64);
+        assert_eq!(mac, hmac_sha256_hex(b"node-secret", b"payload-v1"));
     }
 }
