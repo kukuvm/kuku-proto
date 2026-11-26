@@ -98,6 +98,15 @@ pub struct SelfHostedRelayNode {
     pub ws_url: String,
     #[serde(default)]
     pub access_token: Option<String>,
+    /// Optional Ed25519 public key pin (`hex`), matching RustDesk self-hosted key verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pubkey_hex: Option<String>,
+}
+
+/// Deterministic privacy-safe account fingerprint (`sha256(user_id)[..16 hex]`) for LAN beacons.
+pub fn account_hint_for_user(user_id: &str) -> String {
+    let digest = Sha256::digest(user_id.as_bytes());
+    hex_encode(&digest[..8])
 }
 
 /// Computes `HMAC-SHA256(secret, message)` hex without C OpenSSL bindings (matching Node.js `node:crypto`).
@@ -253,6 +262,8 @@ pub struct MeshDeviceRegistration {
     pub krp_port: u16,
     #[serde(default)]
     pub lan_addrs: Vec<String>,
+    #[serde(default)]
+    pub wan_addrs: Vec<String>,
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
@@ -271,6 +282,8 @@ pub struct MeshNodeSummary {
     pub krp_port: u16,
     #[serde(default)]
     pub lan_addrs: Vec<String>,
+    #[serde(default)]
+    pub wan_addrs: Vec<String>,
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
@@ -357,6 +370,22 @@ pub enum SignalEnvelope {
         session_id: String,
         relay_ws_url: String,
         host_token: String,
+    },
+    /// RustDesk `hbbs`-inspired WAN/LAN P2P hole-punch negotiation (same-account devices ONLY).
+    PunchHoleRequest {
+        target_device_id: String,
+        session_id: String,
+        controller_addrs: Vec<String>,
+    },
+    PunchHoleOffer {
+        session_id: String,
+        controller_device_id: String,
+        peer_addrs: Vec<String>,
+    },
+    PunchHoleReady {
+        target_device_id: String,
+        session_id: String,
+        host_addrs: Vec<String>,
     },
     PolicyUpdated {
         policy: EntitlementPolicy,

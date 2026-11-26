@@ -18,8 +18,8 @@ pub use cloud::{
     CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, CloudLoginRequest, CloudLoginResponse,
     CloudPolicyRefreshResponse, DeviceMeshLease, MeshDeviceRegistration, MeshNodeSummary,
     OfficialRelayNodeCert, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership, RelaySessionRequest,
-    RelaySessionTicket, SelfHostedRelayNode, SignalEnvelope, TransportPathKind, hex_decode_vec,
-    hex_encode, hmac_sha256_hex,
+    RelaySessionTicket, SelfHostedRelayNode, SignalEnvelope, TransportPathKind,
+    account_hint_for_user, hex_decode_vec, hex_encode, hmac_sha256_hex,
 };
 pub use policy::EntitlementPolicy;
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
@@ -280,6 +280,9 @@ pub enum KrpRpcRequest {
         client_platform: String,
         security_pin: Option<String>,
         account_token: Option<String>,
+        /// Caller's signed-in KuKu account `user_id` used for strict same-account enforcement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_user_id: Option<String>,
     },
     ListTargets,
     StartTarget {
@@ -598,5 +601,14 @@ mod tests {
         let mac = hmac_sha256_hex(b"node-secret", b"payload-v1");
         assert_eq!(mac.len(), 64);
         assert_eq!(mac, hmac_sha256_hex(b"node-secret", b"payload-v1"));
+
+        let punch = SignalEnvelope::PunchHoleRequest {
+            target_device_id: "host-1".into(),
+            session_id: "p2p-1".into(),
+            controller_addrs: vec!["198.51.100.10:55123".into()],
+        };
+        let pj = serde_json::to_string(&punch).unwrap();
+        assert_eq!(serde_json::from_str::<SignalEnvelope>(&pj).unwrap(), punch);
+        assert_eq!(account_hint_for_user("user-123").len(), 16);
     }
 }
