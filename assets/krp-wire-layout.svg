@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 260" width="880" height="260">
+  <rect width="880" height="260" rx="14" fill="#0b1220"/>
+  <text x="28" y="38" fill="#f8fafc" font-family="Inter, sans-serif" font-size="17" font-weight="700">kuku-proto — KRP v1 Binary Frame &amp; Contract Map (Apache-2.0)</text>
+  <rect x="28" y="64" width="260" height="162" rx="10" fill="#131f35" stroke="#38bdf8"/>
+  <text x="44" y="92" fill="#38bdf8" font-family="SF Mono, monospace" font-size="13" font-weight="700">wire.rs (Zero-JSON)</text>
+  <text x="44" y="118" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">0x01 MultiTouch Batch (16B/slot)</text>
+  <text x="44" y="140" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">0x02 HID Key Chord (5-6B LE)</text>
+  <text x="44" y="162" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">0x06/07 Pointer &amp; Scroll</text>
+  <text x="44" y="184" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">0x10.. H.264/HEVC + Audio</text>
+  <text x="44" y="206" fill="#34d399" font-family="SF Mono, monospace" font-size="11.5">0x14 TCP Tunnel + PTY + ACK</text>
+
+  <rect x="310" y="64" width="260" height="162" rx="10" fill="#131f35" stroke="#a78bfa"/>
+  <text x="326" y="92" fill="#a78bfa" font-family="SF Mono, monospace" font-size="13" font-weight="700">policy.rs &amp; cloud.rs</text>
+  <text x="326" y="118" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">TargetCapabilities Negotiation</text>
+  <text x="326" y="140" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">Ed25519 Signed Mesh Leases</text>
+  <text x="326" y="162" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">Android 3-Flavor AppIDs</text>
+  <text x="326" y="184" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">kukuremote:// Launch URIs</text>
+  <text x="326" y="206" fill="#34d399" font-family="SF Mono, monospace" font-size="11.5">Signed Client OTA Manifests</text>
+
+  <rect x="592" y="64" width="260" height="162" rx="10" fill="#131f35" stroke="#34d399"/>
+  <text x="608" y="92" fill="#34d399" font-family="SF Mono, monospace" font-size="13" font-weight="700">key_chord / crash / diag</text>
+  <text x="608" y="118" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">Cross-OS HID Chord Parser</text>
+  <text x="608" y="140" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">PII &amp; Exact-IP Log Scrubber</text>
+  <text x="608" y="162" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">Sticky Alert Coalescing</text>
+  <text x="608" y="184" fill="#e2e8f0" font-family="SF Mono, monospace" font-size="11.5">Crash Breadcrumb Persistence</text>
+  <text x="608" y="206" fill="#38bdf8" font-family="SF Mono, monospace" font-size="11.5">Depends on: kukuvm/kuku-core</text>
+</svg>
