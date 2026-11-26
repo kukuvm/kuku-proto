@@ -4,12 +4,175 @@
 //! Shared identically between `crates/kuku-remote`, `apps/kuku-remote`, `apps/kukuvm`, and
 //! `services/KuKu Cloud` (`docs/08` §8 & `docs/09`).
 
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{AndroidApkFlavor, EntitlementPolicy, RemoteNodeKind, RemoteTargetSummary};
 
 pub const CLOUD_DEFAULT_HTTP_PORT: u16 = 17680;
+pub const RELAY_DEFAULT_NODE_PORT: u16 = 17690;
 pub const CLOUD_LEASE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Transport path actually selected when pairing two KRP endpoints (`docs/08` §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportPathKind {
+    #[default]
+    DirectP2p,
+    OfficialRelay,
+    SelfHostedRelay,
+}
+
+/// Cryptographic distinction between Official Managed Relay Nodes and Customer Self-Hosted Nodes.
+/// Self-hosted nodes are NEVER managed by or reported to Official Cloud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayNodeOwnership {
+    OfficialManaged,
+    CustomerSelfHosted,
+}
+
+/// Ed25519-attested Official Managed Relay Node descriptor issued by `KuKu Cloud`.
+/// Any customer-deployed node lacks Official Authority's Ed25519 private signature and is
+/// cryptographically classified as self-hosted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfficialRelayNodeCert {
+    pub node_id: String,
+    pub display_name: String,
+    pub region: String,
+    pub ws_url: String,
+    pub node_pubkey_hex: String,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub signature_hex: String,
+}
+
+impl OfficialRelayNodeCert {
+    pub fn canonical_payload(&self) -> String {
+        format!(
+            "kuku-official-relay-v1:{}:{}:{}:{}:{}:{}:{}",
+            self.node_id,
+            self.display_name,
+            self.region,
+            self.ws_url,
+            self.node_pubkey_hex,
+            self.issued_at_ms,
+            self.expires_at_ms
+        )
+    }
+
+    pub fn sign_with_secret_hex(&mut self, authority_secret_hex: &str) -> Result<(), String> {
+        let seed = hex_decode_32(authority_secret_hex)?;
+        let signing = SigningKey::from_bytes(&seed);
+        let sig = signing.sign(self.canonical_payload().as_bytes());
+        self.signature_hex = hex_encode(&sig.to_bytes());
+        Ok(())
+    }
+
+    pub fn verify_with_authority_pubkey(
+        &self,
+        authority_pubkey_hex: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if now_ms < self.issued_at_ms || now_ms >= self.expires_at_ms {
+            return Err("official relay certificate expired or not yet valid".into());
+        }
+        let pk_bytes = hex_decode_32(authority_pubkey_hex)?;
+        let sig_bytes = hex_decode_64(&self.signature_hex)?;
+        let verifying =
+            VerifyingKey::from_bytes(&pk_bytes).map_err(|e| format!("bad authority pubkey: {e}"))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying
+            .verify(self.canonical_payload().as_bytes(), &signature)
+            .map_err(|e| format!("invalid official relay Ed25519 signature: {e}"))
+    }
+}
+
+/// Pure client-local configuration for a customer's self-hosted `kuku-relay-node`.
+/// Stored strictly on client/host disk; NEVER uploaded to, read by, or synchronized with `KuKu Cloud`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfHostedRelayNode {
+    pub id: String,
+    pub name: String,
+    pub ws_url: String,
+    #[serde(default)]
+    pub access_token: Option<String>,
+}
+
+/// Computes `HMAC-SHA256(secret, message)` hex without C OpenSSL bindings (matching Node.js `node:crypto`).
+pub fn hmac_sha256_hex(secret: &[u8], message: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if secret.len() > 64 {
+        let hashed = Sha256::digest(secret);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+
+    let mut o_pad = [0x5cu8; 64];
+    let mut i_pad = [0x36u8; 64];
+    for i in 0..64 {
+        o_pad[i] ^= key_block[i];
+        i_pad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(i_pad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_pad);
+    outer.update(inner_hash);
+    hex_encode(&outer.finalize())
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn hex_decode_vec(hex: &str) -> Result<Vec<u8>, String> {
+    let clean = hex.trim();
+    if !clean.len().is_multiple_of(2) {
+        return Err("odd hex length".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    let bytes = clean.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("invalid hex char '{}'", b as char)),
+    }
+}
+
+fn hex_decode_32(hex: &str) -> Result<[u8; 32], String> {
+    let v = hex_decode_vec(hex)?;
+    v.try_into()
+        .map_err(|_| "expected 32-byte hex string".to_owned())
+}
+
+fn hex_decode_64(hex: &str) -> Result<[u8; 64], String> {
+    let v = hex_decode_vec(hex)?;
+    v.try_into()
+        .map_err(|_| "expected 64-byte hex string".to_owned())
+}
 
 /// 7-day offline mutual-trust certificate issued by `KuKu Cloud` for LAN direct connections
 /// even when WAN internet is unavailable (`docs/08` §8.2).
@@ -117,6 +280,8 @@ pub struct MeshNodeSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelaySessionRequest {
     pub target_device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_relay_node_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +293,10 @@ pub struct RelaySessionTicket {
     pub host_token: String,
     pub policy: EntitlementPolicy,
     pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_node_id: Option<String>,
+    #[serde(default)]
+    pub official_verified: bool,
 }
 
 impl RelaySessionTicket {
@@ -178,6 +347,16 @@ pub enum SignalEnvelope {
         relay_ws_url: String,
         host_token: String,
         policy: EntitlementPolicy,
+        #[serde(default)]
+        is_self_hosted: bool,
+    },
+    /// Ephemeral client-to-host custom self-hosted relay trigger forwarded purely in RAM by signaling.
+    /// `KuKu Cloud` NEVER stores, logs, inspects, or dials `relay_ws_url`.
+    EphemeralSelfHostedBridge {
+        target_device_id: String,
+        session_id: String,
+        relay_ws_url: String,
+        host_token: String,
     },
     PolicyUpdated {
         policy: EntitlementPolicy,
