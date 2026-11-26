@@ -334,6 +334,13 @@ pub enum KrpRpcRequest {
         target_id: String,
         enabled: bool,
     },
+    GetClipboard {
+        target_id: String,
+    },
+    SetClipboard {
+        target_id: String,
+        text: String,
+    },
 }
 
 /// `ch-rpc` response / server-pushed event envelope.
@@ -380,6 +387,10 @@ pub enum KrpRpcMessage {
     ActionOk {
         action: String,
         detail: String,
+    },
+    ClipboardData {
+        target_id: String,
+        text: String,
     },
     Error {
         code: String,
@@ -610,5 +621,18 @@ mod tests {
         let pj = serde_json::to_string(&punch).unwrap();
         assert_eq!(serde_json::from_str::<SignalEnvelope>(&pj).unwrap(), punch);
         assert_eq!(account_hint_for_user("user-123").len(), 16);
+
+        let clip_req = KrpRpcRequest::SetClipboard {
+            target_id: "primary".into(),
+            text: "KuKu-Clipboard-Sync".into(),
+        };
+        let clip_json = serde_json::to_string(&clip_req).unwrap();
+        assert!(clip_json.contains("set_clipboard"));
+        let clip_msg = KrpRpcMessage::ClipboardData {
+            target_id: "primary".into(),
+            text: "KuKu-Clipboard-Sync".into(),
+        };
+        let msg_json = serde_json::to_string(&clip_msg).unwrap();
+        assert!(msg_json.contains("clipboard_data"));
     }
 }
