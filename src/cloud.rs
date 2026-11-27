@@ -491,10 +491,20 @@ pub struct MeshNodeSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayNodeRttProbe {
+    pub node_id: String,
+    pub rtt_ms: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelaySessionRequest {
     pub target_device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_relay_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_rtts: Vec<RelayNodeRttProbe>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_node_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
