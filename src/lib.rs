@@ -17,14 +17,17 @@ use thiserror::Error;
 pub use cloud::{
     CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, CloudChangePasswordRequest,
     CloudDeleteAccountRequest, CloudLoginRequest, CloudLoginResponse,
-    CloudPolicyRefreshResponse, CloudRefreshRequest, CloudRegisterRequest,
-    DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease, MeshDeviceRegistration, MeshNodeSummary,
+    CloudPolicyRefreshResponse, CloudQrConfirmRequest, CloudQrCreateRequest,
+    CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest, CloudRegisterRequest,
+    CloudRemoteDeviceSignOutRequest, DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease,
+    DeviceTrustMode, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration, MeshNodeSummary,
     OfficialRelayNodeCert, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership, RelayNodeRttProbe,
-    RelaySessionRequest,
-    RelaySessionTicket, SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPeersResponse,
-    SelfHostedRelayNode, SignalEnvelope, TransportPathKind, account_hint_for_user,
-    derive_peer_code, format_peer_code, hex_decode_vec, hex_encode, hmac_sha256_hex,
-    normalize_peer_code, normalize_private_node_ws_url, private_node_scope_id, ws_to_http_base,
+    RelaySessionRequest, RelaySessionTicket, SelfHostedPeerAnnounce, SelfHostedPeerSummary,
+    SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope, SignedRelayUpdateManifest,
+    TransportPathKind, account_hint_for_user, derive_peer_code, format_peer_code, hex_decode_vec,
+    hex_encode, hmac_sha256_hex, is_newer_semver, normalize_peer_code,
+    normalize_private_node_ws_url, parse_semver_triple, private_node_scope_id,
+    validate_self_hosted_access_key, ws_to_http_base,
 };
 pub use policy::{EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
@@ -361,6 +364,10 @@ pub enum KrpRpcRequest {
         /// Caller's signed-in KuKu account `user_id` used for strict same-account enforcement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_user_id: Option<String>,
+        /// Transcript-bound `HMAC-SHA256(e2ee_transcript_id, pin_or_token)` proof for zero-knowledge
+        /// relay verification. Defeats both passive sniffing and active X25519 MITM by a rogue relay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pin_channel_binding_hex: Option<String>,
     },
     ListTargets,
     StartTarget {
@@ -479,6 +486,9 @@ pub enum KrpRpcRequest {
     SetAutoClipboard {
         enabled: bool,
     },
+    /// Mobile-only command allowing an authenticated phone/tablet controller on the same account
+    /// to remotely sign out a desktop computer's account (`Windows / macOS / Linux`).
+    SignOutHostAccount,
 }
 
 /// `ch-rpc` response / server-pushed event envelope.

@@ -14,6 +14,112 @@ pub const CLOUD_DEFAULT_HTTP_PORT: u16 = 17680;
 pub const DEFAULT_OFFICIAL_CLOUD_URL: &str = "https://api.kukuvm.com";
 pub const RELAY_DEFAULT_NODE_PORT: u16 = 17690;
 pub const CLOUD_LEASE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const MIN_SELF_HOSTED_ACCESS_KEY_LEN: usize = 8;
+
+/// Validates that a customer self-hosted node Access Key is non-empty and at least 8 characters.
+/// Self-hosted nodes strictly reject unauthenticated / keyless connections (`安全第一`).
+pub fn validate_self_hosted_access_key(raw: Option<&str>) -> Result<String, String> {
+    let clean = raw.map(str::trim).unwrap_or("");
+    if clean.is_empty() {
+        return Err("自建节点必须配置连接密钥（Access Key），未携带密钥的连接一律拒绝".into());
+    }
+    if clean.len() < MIN_SELF_HOSTED_ACCESS_KEY_LEN {
+        return Err(format!(
+            "自建节点连接密钥（Access Key）长度不能少于 {MIN_SELF_HOSTED_ACCESS_KEY_LEN} 位"
+        ));
+    }
+    Ok(clean.to_owned())
+}
+
+/// Parses `"v1.2.3"` or `"1.2.3-rc1"` into `(major, minor, patch)`.
+pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Returns `true` iff `candidate` is strictly newer than `current` (anti-downgrade gate).
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    match (parse_semver_triple(candidate), parse_semver_triple(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => false,
+    }
+}
+
+/// Ed25519-signed immutable binary update manifest pushed from `KuKu Cloud` to Official Relay Nodes.
+///
+/// Zero-RCE & anti-tamper guarantees:
+/// - Ed25519 signature under `OFFICIAL_AUTHORITY_PUBKEY_HEX` covers `version`, `arch`, `download_url`,
+///   `sha256_hex`, `file_size_bytes`, `issued_at_ms`, and `expires_at_ms` BEFORE a single byte is fetched.
+/// - Strict monotonic SemVer gate (`is_newer_semver`) blocks rollback/downgrade attacks.
+/// - Relay nodes enforce HTTPS, cap download size (`<= 64 MiB`), verify SHA-256 + ELF/Mach-O magic,
+///   and atomically rename over `current_exe()` without ever invoking `/bin/sh` or `Command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRelayUpdateManifest {
+    pub version: String,
+    pub arch: String,
+    pub download_url: String,
+    pub sha256_hex: String,
+    pub file_size_bytes: u64,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub signature_hex: String,
+}
+
+impl SignedRelayUpdateManifest {
+    pub fn canonical_payload(&self) -> String {
+        format!(
+            "kuku-relay-update-v1:{}:{}:{}:{}:{}:{}:{}",
+            self.version.trim(),
+            self.arch.trim(),
+            self.download_url.trim(),
+            self.sha256_hex.trim().to_ascii_lowercase(),
+            self.file_size_bytes,
+            self.issued_at_ms,
+            self.expires_at_ms,
+        )
+    }
+
+    pub fn sign_with_secret_hex(&mut self, authority_secret_hex: &str) -> Result<(), String> {
+        let seed = hex_decode_32(authority_secret_hex)?;
+        let signing = SigningKey::from_bytes(&seed);
+        let sig = signing.sign(self.canonical_payload().as_bytes());
+        self.signature_hex = hex_encode(&sig.to_bytes());
+        Ok(())
+    }
+
+    pub fn verify_with_authority_pubkey(
+        &self,
+        authority_pubkey_hex: &str,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        if now_ms < self.issued_at_ms || now_ms >= self.expires_at_ms {
+            return Err("relay update manifest expired or not yet valid".into());
+        }
+        if self.file_size_bytes < 4096 || self.file_size_bytes > 64 * 1024 * 1024 {
+            return Err("relay update binary size out of allowed bounds (4 KiB ..= 64 MiB)".into());
+        }
+        let clean_sha = self.sha256_hex.trim();
+        if clean_sha.len() != 64 || !clean_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("relay update sha256_hex must be 64 hex chars".into());
+        }
+        let pk_bytes = hex_decode_32(authority_pubkey_hex)?;
+        let sig_bytes = hex_decode_64(&self.signature_hex)?;
+        let verifying =
+            VerifyingKey::from_bytes(&pk_bytes).map_err(|e| format!("bad authority pubkey: {e}"))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying
+            .verify(self.canonical_payload().as_bytes(), &signature)
+            .map_err(|e| format!("invalid relay update Ed25519 signature: {e}"))
+    }
+}
 
 /// Transport path actually selected when pairing two KRP endpoints (`docs/08` §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -537,6 +643,65 @@ impl RelaySessionTicket {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceTrustMode {
+    #[default]
+    Trusted,
+    Temporary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudQrCreateRequest {
+    pub device_id: String,
+    pub device_name: String,
+    pub os_platform: String,
+    pub node_kind: RemoteNodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apk_flavor: Option<AndroidApkFlavor>,
+    #[serde(default)]
+    pub public_key_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudQrCreateResponse {
+    pub qr_id: String,
+    pub secret: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudQrConfirmRequest {
+    pub trust_mode: DeviceTrustMode,
+    #[serde(default = "default_temp_idle_timeout_mins")]
+    pub idle_timeout_mins: u32,
+}
+
+fn default_temp_idle_timeout_mins() -> u32 {
+    30
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudQrStatusResponse {
+    /// `"pending" | "scanned" | "confirmed" | "expired"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner_name: Option<String>,
+    #[serde(default)]
+    pub trust_mode: DeviceTrustMode,
+    #[serde(default = "default_temp_idle_timeout_mins")]
+    pub idle_timeout_mins: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<CloudLoginResponse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRemoteDeviceSignOutRequest {
+    pub caller_platform: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudPolicyRefreshResponse {
     pub user_id: String,
@@ -604,6 +769,12 @@ pub enum SignalEnvelope {
     },
     PolicyUpdated {
         policy: EntitlementPolicy,
+    },
+    /// Pushed by `KuKu Cloud` when a mobile phone signs out a desktop device's account remotely.
+    RemoteAccountSignOut {
+        target_device_id: String,
+        #[serde(default)]
+        reason: String,
     },
     Error {
         code: String,
