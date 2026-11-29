@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.8.0014";
+pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.8.0015";
 
 fn default_true() -> bool {
     true
@@ -48,8 +48,8 @@ impl EntitlementPolicy {
             max_lan_fps: 144,
             max_wan_height_px: 1440,
             max_wan_fps: 144,
-            max_stream_bitrate_kbps: 40_000,
-            relay_rate_limit_kbps: 40_000,
+            max_stream_bitrate_kbps: 100_000,
+            relay_rate_limit_kbps: 100_000,
             max_desktop_shortcuts: None,
             max_apk_upload_mb: 4_096,
             allow_cross_device_sync: true,
@@ -134,31 +134,34 @@ fn default_relay_tiebreak_ms() -> u32 {
     120
 }
 fn default_wan_inflight_kb() -> u32 {
-    512
+    2048
 }
 fn default_lan_fps() -> u32 {
-    60
+    144
 }
 fn default_wan_fps() -> u32 {
-    60
+    90
 }
 fn default_relay_fps() -> u32 {
-    60
+    90
 }
 fn default_lan_bitrate_kbps() -> u32 {
-    16_000
+    24_000
 }
 fn default_wan_bitrate_kbps() -> u32 {
-    6_000
+    16_000
 }
 fn default_relay_bitrate_kbps() -> u32 {
-    4_500
+    14_000
 }
 fn default_wan_height_px() -> u32 {
     1080
 }
 fn default_multi_viewer_fps() -> u32 {
     60
+}
+fn default_relay_parallel_lanes() -> u8 {
+    4
 }
 
 /// Hot-reloadable, Cloud-pushed network transport, P2P race, and video QoS profile.
@@ -205,13 +208,15 @@ pub struct DynamicNetworkProfile {
     #[serde(default = "default_relay_tiebreak_ms")]
     pub relay_p2p_tiebreak_ms: u32,
 
-    // --- 2. Media Datagram Fast-Path & Congestion Window ---
+    // --- 2. Media Datagram Fast-Path, Striped Multi-Lane & Congestion Window ---
     #[serde(default = "default_true")]
     pub enable_krp_udp_lan: bool,
     #[serde(default = "default_true")]
     pub enable_krp_udp_wan: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_relay_udp: bool,
+    #[serde(default = "default_relay_parallel_lanes")]
+    pub relay_parallel_lanes: u8,
     #[serde(default = "default_true")]
     pub fec_enabled: bool,
     #[serde(default = "default_wan_inflight_kb")]
@@ -238,6 +243,12 @@ pub struct DynamicNetworkProfile {
     pub multi_viewer_fps_cap: u32,
     #[serde(default)]
     pub win_prefer_hw_mft: bool,
+
+    // --- 4. Control-Plane Endpoint Migration & HA Failover ---
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_cloud_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallback_cloud_base_urls: Vec<String>,
 }
 
 impl Default for DynamicNetworkProfile {
@@ -262,7 +273,8 @@ impl Default for DynamicNetworkProfile {
             relay_p2p_tiebreak_ms: default_relay_tiebreak_ms(),
             enable_krp_udp_lan: true,
             enable_krp_udp_wan: true,
-            enable_relay_udp: true,
+            enable_relay_udp: false,
+            relay_parallel_lanes: default_relay_parallel_lanes(),
             fec_enabled: true,
             wan_max_inflight_kb: default_wan_inflight_kb(),
             lan_default_fps: default_lan_fps(),
@@ -275,6 +287,8 @@ impl Default for DynamicNetworkProfile {
             relay_max_height_px: default_wan_height_px(),
             multi_viewer_fps_cap: default_multi_viewer_fps(),
             win_prefer_hw_mft: false,
+            preferred_cloud_base_url: None,
+            fallback_cloud_base_urls: Vec::new(),
         }
     }
 }
@@ -304,13 +318,14 @@ impl DynamicNetworkProfile {
         out.ipv6_head_start_ms = out.ipv6_head_start_ms.clamp(0, 1500);
         out.wan_ipv4_head_start_ms = out.wan_ipv4_head_start_ms.clamp(0, 1500);
         out.relay_p2p_tiebreak_ms = out.relay_p2p_tiebreak_ms.clamp(0, 800);
-        out.wan_max_inflight_kb = out.wan_max_inflight_kb.clamp(160, 4096);
+        out.relay_parallel_lanes = out.relay_parallel_lanes.clamp(1, 8);
+        out.wan_max_inflight_kb = out.wan_max_inflight_kb.clamp(160, 8192);
         out.lan_default_fps = out.lan_default_fps.clamp(15, 144);
         out.wan_p2p_default_fps = out.wan_p2p_default_fps.clamp(15, 144);
-        out.relay_default_fps = out.relay_default_fps.clamp(15, 120);
-        out.lan_auto_bitrate_kbps = out.lan_auto_bitrate_kbps.clamp(1_500, 35_000);
-        out.wan_p2p_auto_bitrate_kbps = out.wan_p2p_auto_bitrate_kbps.clamp(1_000, 25_000);
-        out.relay_auto_bitrate_kbps = out.relay_auto_bitrate_kbps.clamp(800, 20_000);
+        out.relay_default_fps = out.relay_default_fps.clamp(15, 144);
+        out.lan_auto_bitrate_kbps = out.lan_auto_bitrate_kbps.clamp(1_500, 60_000);
+        out.wan_p2p_auto_bitrate_kbps = out.wan_p2p_auto_bitrate_kbps.clamp(1_000, 50_000);
+        out.relay_auto_bitrate_kbps = out.relay_auto_bitrate_kbps.clamp(800, 50_000);
         out.wan_max_height_px = if out.wan_max_height_px == 0 {
             0
         } else {
@@ -321,7 +336,24 @@ impl DynamicNetworkProfile {
         } else {
             out.relay_max_height_px.clamp(540, 2160)
         };
-        out.multi_viewer_fps_cap = out.multi_viewer_fps_cap.clamp(15, 120);
+        out.multi_viewer_fps_cap = out.multi_viewer_fps_cap.clamp(15, 144);
+        out.preferred_cloud_base_url = out
+            .preferred_cloud_base_url
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| {
+                (u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost"))
+                    && u.len() <= 256
+            });
+        out.fallback_cloud_base_urls = out
+            .fallback_cloud_base_urls
+            .into_iter()
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| {
+                (u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost"))
+                    && u.len() <= 256
+            })
+            .take(6)
+            .collect();
         out
     }
 }
