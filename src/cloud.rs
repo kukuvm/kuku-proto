@@ -131,6 +131,177 @@ impl SignedRelayUpdateManifest {
     }
 }
 
+/// Ed25519-signed Cloud Control-Plane URL migration & HA failover directive pushed from `KuKu Cloud`
+/// to Official Relay Nodes (`/v1/relay/heartbeat`) and Mesh Clients (`/v1/signal`).
+///
+/// Allows seamlessly relocating `cloud.kukuvm.com` / `api.kukuvm.com` to a new server or domain
+/// without touching `/etc/kuku-relay/relay.env` or stranding remote edge nodes, while preventing
+/// unauthenticated MITM endpoint hijacking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedCloudEndpointDirective {
+    pub primary_cloud_base_url: String,
+    #[serde(default)]
+    pub fallback_cloud_base_urls: Vec<String>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub signature_hex: String,
+}
+
+impl SignedCloudEndpointDirective {
+    pub fn canonical_payload(&self) -> String {
+        let primary = self.primary_cloud_base_url.trim().trim_end_matches('/');
+        let fallbacks: Vec<&str> = self
+            .fallback_cloud_base_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/'))
+            .filter(|u| !u.is_empty())
+            .collect();
+        format!(
+            "KuKu Cloud-endpoint-v1:{primary}:{}:{}:{}",
+            fallbacks.join(","),
+            self.issued_at_ms,
+            self.expires_at_ms,
+        )
+    }
+
+    pub fn sign_with_secret_hex(&mut self, authority_secret_hex: &str) -> Result<(), String> {
+        self.primary_cloud_base_url = self
+            .primary_cloud_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        self.fallback_cloud_base_urls = self
+            .fallback_cloud_base_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty())
+            .take(6)
+            .collect();
+        let seed = hex_decode_32(authority_secret_hex)?;
+        let signing = SigningKey::from_bytes(&seed);
+        let sig = signing.sign(self.canonical_payload().as_bytes());
+        self.signature_hex = hex_encode(&sig.to_bytes());
+        Ok(())
+    }
+
+    pub fn verify_with_authority_pubkey(
+        &self,
+        authority_pubkey_hex: &str,
+        now_ms: u64,
+        allow_loopback_http: bool,
+    ) -> Result<(), String> {
+        if now_ms < self.issued_at_ms || now_ms >= self.expires_at_ms {
+            return Err("cloud endpoint directive expired or not yet valid".into());
+        }
+        let check_url = |u: &str| -> Result<(), String> {
+            let clean = u.trim();
+            if clean.is_empty() || clean.len() > 256 {
+                return Err("cloud endpoint URL must be 1..=256 chars".into());
+            }
+            let https_ok = clean.starts_with("https://");
+            let loop_ok = allow_loopback_http
+                && (clean.starts_with("http://127.0.0.1")
+                    || clean.starts_with("http://localhost")
+                    || clean.starts_with("http://[::1]"));
+            if !https_ok && !loop_ok {
+                return Err(format!("cloud endpoint URL '{clean}' must use https://"));
+            }
+            Ok(())
+        };
+        check_url(&self.primary_cloud_base_url)?;
+        for fb in &self.fallback_cloud_base_urls {
+            check_url(fb)?;
+        }
+        let pk_bytes = hex_decode_32(authority_pubkey_hex)?;
+        let sig_bytes = hex_decode_64(&self.signature_hex)?;
+        let verifying =
+            VerifyingKey::from_bytes(&pk_bytes).map_err(|e| format!("bad authority pubkey: {e}"))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying
+            .verify(self.canonical_payload().as_bytes(), &signature)
+            .map_err(|e| format!("invalid cloud endpoint Ed25519 signature: {e}"))
+    }
+
+    pub fn primary_heartbeat_url(&self) -> String {
+        format!(
+            "{}/v1/relay/heartbeat",
+            self.primary_cloud_base_url.trim().trim_end_matches('/')
+        )
+    }
+
+    pub fn fallback_heartbeat_urls(&self) -> Vec<String> {
+        self.fallback_cloud_base_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/'))
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("{u}/v1/relay/heartbeat"))
+            .collect()
+    }
+}
+
+/// Live protocol & concurrency capabilities advertised by Official and Self-Hosted `kuku-relay`
+/// nodes in `/healthz`, `/v1/relay/capabilities`, and `X-KuKu-Relay-Caps` handshake headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayTransportCapabilities {
+    pub protocol_version: u32,
+    pub max_parallel_lanes: u8,
+    pub supports_raw_stream: bool,
+    pub supports_udp_fast: bool,
+    pub supports_diag_speedtest: bool,
+    pub socket_buf_mb: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_session_kbps: Option<u32>,
+}
+
+impl Default for RelayTransportCapabilities {
+    fn default() -> Self {
+        Self {
+            protocol_version: 2,
+            max_parallel_lanes: 8,
+            supports_raw_stream: true,
+            supports_udp_fast: true,
+            supports_diag_speedtest: true,
+            socket_buf_mb: 8,
+            effective_session_kbps: None,
+        }
+    }
+}
+
+/// Splits a relay `session_id` into `(base_ticket_sid, Option<substream_tag>)` supporting:
+/// - `{sid}__media` -> `(sid, Some("media:0"))`
+/// - `{sid}__media_{0..15}` -> `(sid, Some("media:{idx}"))`
+/// - `{sid}__raw` / `{sid}__raw_{0..15}` -> `(sid, Some("raw:{idx}"))`
+pub fn split_relay_substream_sid(raw_sid: &str) -> (&str, Option<String>) {
+    let clean = raw_sid.trim();
+    if let Some(base) = clean.strip_suffix("__media") {
+        if !base.is_empty() {
+            return (base, Some("media:0".to_owned()));
+        }
+    }
+    if let Some((base, idx_str)) = clean.rsplit_once("__media_") {
+        if !base.is_empty()
+            && let Ok(idx) = idx_str.parse::<u8>()
+            && idx < 16
+        {
+            return (base, Some(format!("media:{idx}")));
+        }
+    }
+    if let Some(base) = clean.strip_suffix("__raw") {
+        if !base.is_empty() {
+            return (base, Some("raw:0".to_owned()));
+        }
+    }
+    if let Some((base, idx_str)) = clean.rsplit_once("__raw_") {
+        if !base.is_empty()
+            && let Ok(idx) = idx_str.parse::<u8>()
+            && idx < 16
+        {
+            return (base, Some(format!("raw:{idx}")));
+        }
+    }
+    (clean, None)
+}
+
 /// Transport path actually selected when pairing two KRP endpoints (`docs/08` §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -862,6 +1033,8 @@ pub enum SignalEnvelope {
         nodes: Vec<MeshNodeSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_profile: Option<crate::policy::DynamicNetworkProfile>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        relay_nodes: Vec<OfficialRelayNodeCert>,
     },
     Heartbeat {
         device_id: String,
@@ -909,6 +1082,10 @@ pub enum SignalEnvelope {
     /// Hot-reloaded transport, P2P race & QoS profile broadcast live to all connected devices.
     NetworkProfileUpdated {
         network_profile: crate::policy::DynamicNetworkProfile,
+    },
+    /// Signed Cloud Control-Plane URL migration broadcast so connected devices seamlessly follow domain/IP changes.
+    CloudEndpointMigrated {
+        directive: SignedCloudEndpointDirective,
     },
     /// Pushed by `KuKu Cloud` when a mobile phone signs out a desktop device's account remotely.
     RemoteAccountSignOut {
