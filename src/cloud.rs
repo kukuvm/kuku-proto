@@ -561,6 +561,126 @@ pub struct CloudChangePasswordRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudForgotPasswordRequest {
+    pub email: String,
+    #[serde(default)]
+    pub locale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudForgotPasswordResponse {
+    pub ok: bool,
+    pub cooldown_secs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudResetPasswordRequest {
+    pub email: String,
+    pub code: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicChangelogEntry {
+    pub version: String,
+    pub date: String,
+    /// `"all"` | `"kuku-remote"` | `"kukuvm"`
+    pub product: String,
+    pub title_zh: String,
+    pub title_en: String,
+    #[serde(default)]
+    pub items_zh: Vec<String>,
+    #[serde(default)]
+    pub items_en: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackScreenshotUpload {
+    pub file_name: String,
+    pub content_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FeedbackSystemDiagnostics {
+    #[serde(default)]
+    pub os_platform: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub cpu_arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_info: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackSubmitRequest {
+    /// `"kuku-remote"` | `"kukuvm"`
+    pub product: String,
+    /// `"bug"` | `"connection"` | `"performance"` | `"feature"` | `"other"`
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub title: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_info: Option<FeedbackSystemDiagnostics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contact_email: Option<String>,
+    #[serde(default)]
+    pub screenshots: Vec<FeedbackScreenshotUpload>,
+    /// Explicit list of optional metadata keys the user consented to share:
+    /// `"app_version"`, `"system_info"`, `"contact_email"`, `"screenshots"`.
+    #[serde(default)]
+    pub consented_fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackSubmitResponse {
+    pub feedback_id: String,
+    pub lookup_token: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackLookupTicket {
+    pub feedback_id: String,
+    pub lookup_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackLookupRequest {
+    pub tickets: Vec<CloudFeedbackLookupTicket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackReplyPublic {
+    pub reply_id: String,
+    pub responder_name: String,
+    pub body_text: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackStatusItem {
+    pub feedback_id: String,
+    pub product: String,
+    pub category: String,
+    pub description_excerpt: String,
+    pub status: String,
+    pub screenshot_count: usize,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub replies: Vec<CloudFeedbackReplyPublic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudDeleteAccountRequest {
     pub password: String,
 }
