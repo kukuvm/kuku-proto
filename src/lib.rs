@@ -26,11 +26,12 @@ pub use cloud::{
     FeedbackSystemDiagnostics, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
     MeshNodeSummary, OfficialRelayNodeCert, PublicChangelogEntry, RELAY_DEFAULT_NODE_PORT,
     RelayNodeOwnership, RelayNodeRttProbe,
-    RelaySessionRequest, RelaySessionTicket, SelfHostedPeerAnnounce, SelfHostedPeerSummary,
-    SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope, SignedRelayUpdateManifest,
-    TransportPathKind, account_hint_for_user, derive_peer_code, format_peer_code, hex_decode_vec,
-    hex_encode, hmac_sha256_hex, is_newer_semver, normalize_peer_code,
-    normalize_private_node_ws_url, parse_semver_triple, private_node_scope_id,
+    RelaySessionRequest, RelaySessionTicket, RelayTransportCapabilities, SelfHostedPeerAnnounce,
+    SelfHostedPeerSummary, SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope,
+    SignedCloudEndpointDirective, SignedRelayUpdateManifest, TransportPathKind,
+    account_hint_for_user, derive_peer_code, format_peer_code, hex_decode_vec, hex_encode,
+    hmac_sha256_hex, is_newer_semver, normalize_peer_code, normalize_private_node_ws_url,
+    parse_semver_triple, private_node_scope_id, split_relay_substream_sid,
     validate_self_hosted_access_key, ws_to_http_base,
 };
 pub use policy::{DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
