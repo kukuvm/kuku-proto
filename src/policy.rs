@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.8.0015";
+pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.8.0016";
 
 fn default_true() -> bool {
     true
@@ -158,7 +158,7 @@ fn default_wan_height_px() -> u32 {
     1080
 }
 fn default_multi_viewer_fps() -> u32 {
-    60
+    120
 }
 fn default_relay_parallel_lanes() -> u8 {
     4
@@ -241,7 +241,7 @@ pub struct DynamicNetworkProfile {
     pub relay_max_height_px: u32,
     #[serde(default = "default_multi_viewer_fps")]
     pub multi_viewer_fps_cap: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub win_prefer_hw_mft: bool,
 
     // --- 4. Control-Plane Endpoint Migration & HA Failover ---
@@ -286,7 +286,7 @@ impl Default for DynamicNetworkProfile {
             wan_max_height_px: default_wan_height_px(),
             relay_max_height_px: default_wan_height_px(),
             multi_viewer_fps_cap: default_multi_viewer_fps(),
-            win_prefer_hw_mft: false,
+            win_prefer_hw_mft: true,
             preferred_cloud_base_url: None,
             fallback_cloud_base_urls: Vec::new(),
         }
