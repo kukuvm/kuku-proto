@@ -37,19 +37,20 @@ pub use cloud::{
 pub use policy::{DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
+    AUDIO_CODEC_IMA_ADPCM_STEREO, AUDIO_CODEC_PCM16_LE, AUDIO_HEADER_LEN, AudioFrameHeader,
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES, DirtyRect,
-    INPUT_ACK_LEN, InputAckPacket, InputAckStatus, KrpInputPacket, MAX_TERM_DATA_CHUNK,
-    NavActionCode, OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK, OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY,
-    OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION, OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT,
-    OP_INPUT_WHEEL_SCROLL, OP_QOS_TELEMETRY, OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE,
-    OP_TERM_SIGNAL, OP_VIDEO_ACK, OP_VIDEO_FRAME, QOS_TELEMETRY_FLAG_DEGRADED,
-    QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE, QOS_TELEMETRY_LEN,
-    QosPipelineTelemetry, SessionLifecycleState, TERM_ACK_LEN, TERM_DATA_HEADER_LEN,
-    TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TermAckPacket, TermResizePacket, TermSignalCode,
-    TermSignalPacket, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_FEC_RECOVERED,
-    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN,
-    VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_term_data,
-    encode_term_data,
+    INPUT_ACK_LEN, ImaAdpcmStereoEncoder, InputAckPacket, InputAckStatus, KrpInputPacket,
+    MAX_TERM_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK,
+    OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION,
+    OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL, OP_QOS_TELEMETRY,
+    OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_VIDEO_ACK, OP_VIDEO_FRAME,
+    QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE,
+    QOS_TELEMETRY_LEN, QosPipelineTelemetry, SessionLifecycleState, TERM_ACK_LEN,
+    TERM_DATA_HEADER_LEN, TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TermAckPacket, TermResizePacket,
+    TermSignalCode, TermSignalPacket, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_FEC_RECOVERED,
+    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN, VIDEO_HEADER_LEN,
+    VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_audio_frame_to_interleaved_i16,
+    decode_term_data, encode_term_data,
 };
 
 pub const KRP_PROTOCOL_VERSION: u32 = 1;
@@ -426,7 +427,10 @@ impl TargetCapabilities {
             media: MediaCapabilities {
                 codecs,
                 supports_yuv444: false,
-                supports_audio_capture: false,
+                supports_audio_capture: matches!(
+                    kind,
+                    RemoteNodeKind::MacOsDesktop | RemoteNodeKind::WindowsDesktop
+                ),
                 max_refresh_rate: if max_hz == 0 { 0 } else { max_hz.clamp(30, 144) },
             },
             input: InputCapabilities {
