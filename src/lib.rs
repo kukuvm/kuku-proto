@@ -37,14 +37,19 @@ pub use cloud::{
 pub use policy::{DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
-    CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DirtyRect, KrpInputPacket, NavActionCode,
-    OP_CURSOR_SHAPE_SYNC, OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH,
-    OP_INPUT_NAV_ACTION, OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL,
-    OP_QOS_TELEMETRY, OP_VIDEO_ACK, OP_VIDEO_FRAME, QOS_TELEMETRY_FLAG_DEGRADED,
+    CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES, DirtyRect,
+    INPUT_ACK_LEN, InputAckPacket, InputAckStatus, KrpInputPacket, MAX_TERM_DATA_CHUNK,
+    NavActionCode, OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK, OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY,
+    OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION, OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT,
+    OP_INPUT_WHEEL_SCROLL, OP_QOS_TELEMETRY, OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE,
+    OP_TERM_SIGNAL, OP_VIDEO_ACK, OP_VIDEO_FRAME, QOS_TELEMETRY_FLAG_DEGRADED,
     QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE, QOS_TELEMETRY_LEN,
-    QosPipelineTelemetry, SessionLifecycleState, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_FEC_RECOVERED,
+    QosPipelineTelemetry, SessionLifecycleState, TERM_ACK_LEN, TERM_DATA_HEADER_LEN,
+    TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TermAckPacket, TermResizePacket, TermSignalCode,
+    TermSignalPacket, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_FEC_RECOVERED,
     VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN,
-    VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    VIDEO_HEADER_LEN, VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_term_data,
+    encode_term_data,
 };
 
 pub const KRP_PROTOCOL_VERSION: u32 = 1;
@@ -68,7 +73,7 @@ pub enum KrpError {
     QuotaExceeded(String),
 }
 
-/// Execution node kind (`docs/08` §4.3: first two active now; desktop OS variants reserved for future full-OS remote control).
+/// Execution node kind (`docs/08` §4.3 & `docs/11` §5.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteNodeKind {
@@ -77,6 +82,21 @@ pub enum RemoteNodeKind {
     WindowsDesktop,
     MacOsDesktop,
     LinuxDesktop,
+    /// Headless Linux server daemon (`kuku-remote-agent`, zero X11/Wayland/GUI dependency).
+    LinuxServer,
+}
+
+impl RemoteNodeKind {
+    pub fn is_headless_server(self) -> bool {
+        matches!(self, Self::LinuxServer)
+    }
+
+    pub fn supports_host_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::WindowsDesktop | Self::MacOsDesktop | Self::LinuxDesktop | Self::LinuxServer
+        )
+    }
 }
 
 /// Android 3-Flavor build & distribution identity (`docs/08` §6.2).
@@ -161,7 +181,99 @@ pub struct DesktopTargetCapabilities {
     pub supports_uac_elevation: bool,
 }
 
-/// Modular capability bitmap advertised by each controllable target (`docs/08` §2.2 & §4.3).
+/// Remote PTY terminal & fast command execution capabilities (`docs/11` §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalTargetCapabilities {
+    /// `"unix_pty"` | `"windows_conpty"`
+    pub pty_backend: String,
+    pub available_shells: Vec<String>,
+    pub default_shell: String,
+    pub supports_session_persistence: bool,
+    pub supports_exec_command: bool,
+    pub supports_loopback_tunnel: bool,
+    /// `"sandbox_shared"` | `"user_home"` | `"full_filesystem"`
+    pub filesystem_scope: String,
+}
+
+impl TerminalTargetCapabilities {
+    pub fn for_node_kind(kind: RemoteNodeKind, filesystem_scope: &str) -> Self {
+        let (pty_backend, available_shells, default_shell) = match kind {
+            RemoteNodeKind::WindowsDesktop => (
+                "windows_conpty".to_owned(),
+                vec![
+                    "powershell".to_owned(),
+                    "pwsh".to_owned(),
+                    "cmd".to_owned(),
+                    "wsl".to_owned(),
+                ],
+                "powershell".to_owned(),
+            ),
+            RemoteNodeKind::MacOsDesktop => (
+                "unix_pty".to_owned(),
+                vec!["zsh".to_owned(), "bash".to_owned(), "sh".to_owned()],
+                "zsh".to_owned(),
+            ),
+            _ => (
+                "unix_pty".to_owned(),
+                vec!["bash".to_owned(), "zsh".to_owned(), "sh".to_owned()],
+                "bash".to_owned(),
+            ),
+        };
+        Self {
+            pty_backend,
+            available_shells,
+            default_shell,
+            supports_session_persistence: true,
+            supports_exec_command: true,
+            supports_loopback_tunnel: true,
+            filesystem_scope: filesystem_scope.to_owned(),
+        }
+    }
+}
+
+/// Runtime-probed MCP automation permissions and OS capabilities advertised by a controlled host (`docs/11` §5.1 & §8.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpTargetCapabilities {
+    pub mcp_allowed: bool,
+    pub allow_terminal_exec: bool,
+    pub allow_file_read: bool,
+    pub allow_file_write: bool,
+    pub allow_screen_capture: bool,
+    pub allow_gui_input: bool,
+    #[serde(default)]
+    pub supports_input_ack: bool,
+    #[serde(default)]
+    pub supports_a11y_tree: bool,
+    #[serde(default)]
+    pub supports_system_lock: bool,
+    #[serde(default)]
+    pub supports_unlock_channel: bool,
+    #[serde(default)]
+    pub supports_action_sequence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_permissions_hint: Option<String>,
+}
+
+impl Default for McpTargetCapabilities {
+    fn default() -> Self {
+        Self {
+            mcp_allowed: false,
+            allow_terminal_exec: false,
+            allow_file_read: false,
+            allow_file_write: false,
+            allow_screen_capture: false,
+            allow_gui_input: false,
+            supports_input_ack: true,
+            supports_a11y_tree: false,
+            supports_system_lock: false,
+            supports_unlock_channel: false,
+            supports_action_sequence: true,
+            missing_permissions_hint: None,
+        }
+    }
+}
+
+/// Modular capability bitmap advertised by each controllable target (`docs/08` §2.2 & `docs/11` §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetCapabilities {
     pub node_kind: RemoteNodeKind,
@@ -170,6 +282,10 @@ pub struct TargetCapabilities {
     pub transfer: TransferCapabilities,
     pub android: Option<AndroidTargetCapabilities>,
     pub desktop: Option<DesktopTargetCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<TerminalTargetCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpTargetCapabilities>,
 }
 
 impl TargetCapabilities {
@@ -210,6 +326,8 @@ impl TargetCapabilities {
                 supports_amoled_blackout_keepawake: false,
             }),
             desktop: None,
+            terminal: None,
+            mcp: None,
         }
     }
 
@@ -249,32 +367,39 @@ impl TargetCapabilities {
                 supports_amoled_blackout_keepawake: true,
             }),
             desktop: None,
+            terminal: None,
+            mcp: None,
         }
     }
 
     /// Capabilities advertised by a Windows / macOS / Linux desktop controlled host running `KuKu Remote`.
     /// Note: `KuKuVM` never acts as a macOS desktop host — desktop targets are hosted exclusively by `kuku-remote`.
     pub fn for_desktop_host(kind: RemoteNodeKind, monitor_count: u8, max_hz: u32) -> Self {
+        let codecs = if matches!(kind, RemoteNodeKind::LinuxDesktop) && max_hz == 0 {
+            Vec::new()
+        } else {
+            vec![
+                VideoFrameCodec::HevcAnnexB,
+                VideoFrameCodec::H264AnnexB,
+                VideoFrameCodec::ZlibRgb565,
+                VideoFrameCodec::ZlibRgba,
+                VideoFrameCodec::RawRgba,
+            ]
+        };
         Self {
             node_kind: kind,
             media: MediaCapabilities {
-                codecs: vec![
-                    VideoFrameCodec::HevcAnnexB,
-                    VideoFrameCodec::H264AnnexB,
-                    VideoFrameCodec::ZlibRgb565,
-                    VideoFrameCodec::ZlibRgba,
-                    VideoFrameCodec::RawRgba,
-                ],
+                codecs,
                 supports_yuv444: false,
                 supports_audio_capture: false,
-                max_refresh_rate: max_hz.clamp(30, 144),
+                max_refresh_rate: if max_hz == 0 { 0 } else { max_hz.clamp(30, 144) },
             },
             input: InputCapabilities {
                 multitouch_slots: 0,
-                hid_keyboard: true,
+                hid_keyboard: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
                 gamepad: false,
-                relative_mouse: true,
-                cursor_shape_sync: true,
+                relative_mouse: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
+                cursor_shape_sync: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
@@ -285,6 +410,51 @@ impl TargetCapabilities {
                 monitor_count: monitor_count.max(1),
                 supports_session_lock: true,
                 supports_uac_elevation: matches!(kind, RemoteNodeKind::WindowsDesktop),
+            }),
+            terminal: Some(TerminalTargetCapabilities::for_node_kind(kind, "user_home")),
+            mcp: Some(McpTargetCapabilities {
+                supports_system_lock: true,
+                ..McpTargetCapabilities::default()
+            }),
+        }
+    }
+
+    /// Capabilities advertised by a headless Linux server (`kuku-remote-agent`, `RemoteNodeKind::LinuxServer`).
+    pub fn for_linux_server(filesystem_scope: &str, mcp: McpTargetCapabilities) -> Self {
+        Self {
+            node_kind: RemoteNodeKind::LinuxServer,
+            media: MediaCapabilities {
+                codecs: Vec::new(),
+                supports_yuv444: false,
+                supports_audio_capture: false,
+                max_refresh_rate: 0,
+            },
+            input: InputCapabilities {
+                multitouch_slots: 0,
+                hid_keyboard: false,
+                gamepad: false,
+                relative_mouse: false,
+                cursor_shape_sync: false,
+            },
+            transfer: TransferCapabilities {
+                clipboard_sync: false,
+                chunked_file_transfer: true,
+            },
+            android: None,
+            desktop: None,
+            terminal: Some(TerminalTargetCapabilities::for_node_kind(
+                RemoteNodeKind::LinuxServer,
+                filesystem_scope,
+            )),
+            mcp: Some(McpTargetCapabilities {
+                allow_screen_capture: false,
+                allow_gui_input: false,
+                supports_input_ack: false,
+                supports_a11y_tree: false,
+                supports_system_lock: false,
+                supports_unlock_channel: false,
+                supports_action_sequence: false,
+                ..mcp
             }),
         }
     }
@@ -524,6 +694,148 @@ pub enum KrpRpcRequest {
         width: u32,
         height: u32,
     },
+    /// Lists all active, detached-persistent, and exited-tombstone PTY sessions on `target_id` (`docs/11` §5.3).
+    ListTerminals {
+        target_id: String,
+    },
+    /// Spawns a new concurrent persistent PTY session (keeps running until process exit or host reboot).
+    OpenTerminal {
+        target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        env: std::collections::HashMap<String, String>,
+        #[serde(default = "default_persistent_true")]
+        persistent: bool,
+        #[serde(default)]
+        mcp_origin: bool,
+    },
+    /// Re-attaches (or switches focus) to an existing persistent PTY session using dual-track hydration
+    /// (`"delta"` when `known_offset` is still in the 256 KiB ring, or `"vt_snapshot"` headless screen grid).
+    AttachTerminal {
+        target_id: String,
+        term_id: String,
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_offset: Option<u64>,
+    },
+    /// Unsubscribes live byte streaming from `term_id` without killing or signaling the remote process.
+    DetachTerminal {
+        target_id: String,
+        term_id: String,
+    },
+    /// Updates the user-facing tab label of a concurrent PTY session.
+    RenameTerminal {
+        target_id: String,
+        term_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_title: Option<String>,
+    },
+    /// Explicitly terminates a PTY session's process tree (or purges an exited tombstone).
+    CloseTerminal {
+        target_id: String,
+        term_id: String,
+        #[serde(default)]
+        force_kill: bool,
+    },
+    /// Stateless login-shell command execution fast-path for AI MCP (`kuku_exec_command`, `docs/11` §5.3 & §10.1).
+    ExecCommand {
+        req_tag: String,
+        target_id: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+        env: std::collections::HashMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_output_bytes: Option<u32>,
+        #[serde(default)]
+        mcp_origin: bool,
+    },
+    /// Queries OS CPU/RAM/disk/uptime/lock-screen telemetry for server dashboards & `kuku_system_state`.
+    GetSystemTelemetry {
+        target_id: String,
+    },
+    /// Opens a short-lived `127.0.0.1:<port>` loopback callback tunnel for headless AI CLI OAuth login (`docs/11` §6.4).
+    OpenLoopbackTunnel {
+        tunnel_id: String,
+        target_id: String,
+        remote_loopback_port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u32>,
+    },
+    /// Forwards HTTP callback request/body bytes into an active loopback tunnel.
+    LoopbackTunnelWrite {
+        tunnel_id: String,
+        data_base64: String,
+        #[serde(default)]
+        eof: bool,
+    },
+    /// Closes an active loopback callback tunnel.
+    CloseLoopbackTunnel {
+        tunnel_id: String,
+    },
+}
+
+fn default_persistent_true() -> bool {
+    true
+}
+
+/// Live metadata summary of a persistent remote PTY session (`docs/11` §5.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteTerminalSummary {
+    pub term_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
+    #[serde(default)]
+    pub osc_title: String,
+    pub shell: String,
+    #[serde(default)]
+    pub foreground_cmd: String,
+    #[serde(default)]
+    pub cwd: String,
+    pub pid: u32,
+    pub cols: u16,
+    pub rows: u16,
+    /// `"running_task"` | `"idle_shell"` | `"exited"`
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub current_offset: u64,
+    #[serde(default)]
+    pub bell_pending: bool,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub attached_viewers: u8,
+}
+
+/// Structured host OS resource & session telemetry (`docs/11` §10.1 `kuku_system_state`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSystemTelemetry {
+    pub os_name: String,
+    pub arch: String,
+    pub hostname: String,
+    pub uptime_secs: u64,
+    pub cpu_cores: u32,
+    pub cpu_usage_pct: f32,
+    pub mem_total_bytes: u64,
+    pub mem_used_bytes: u64,
+    pub disk_total_bytes: u64,
+    pub disk_free_bytes: u64,
+    pub active_terminals: u32,
+    #[serde(default)]
+    pub screen_locked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,6 +870,12 @@ pub enum KrpRpcMessage {
         /// Optional latest cached `DynamicNetworkProfile` propagated peer-to-peer during KRP handshake.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_profile: Option<DynamicNetworkProfile>,
+        /// Persistent host `Ed25519` identity public key (`32B` hex) for cryptographic host pinning (`docs/11` §4.1).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_identity_pubkey_hex: Option<String>,
+        /// `Ed25519` signature (`64B` hex) over `"kuku-host-id-v1:" || e2ee_transcript_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_transcript_sig_hex: Option<String>,
     },
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
@@ -626,6 +944,53 @@ pub enum KrpRpcMessage {
         current: (u32, u32),
         original: (u32, u32),
         modes: Vec<DisplayResolutionOption>,
+    },
+    TerminalAttached {
+        target_id: String,
+        summary: RemoteTerminalSummary,
+        term_num: u16,
+        /// `"delta"` | `"vt_snapshot"`
+        hydrate_mode: String,
+        payload_base64: String,
+    },
+    TerminalsSnapshot {
+        target_id: String,
+        sessions: Vec<RemoteTerminalSummary>,
+    },
+    TerminalExited {
+        target_id: String,
+        term_id: String,
+        term_num: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        reason: String,
+    },
+    ExecCommandResult {
+        req_tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        timed_out: bool,
+        stdout: String,
+        stderr: String,
+        truncated: bool,
+        duration_ms: u64,
+    },
+    SystemTelemetry {
+        target_id: String,
+        telemetry: RemoteSystemTelemetry,
+    },
+    LoopbackTunnelOpened {
+        tunnel_id: String,
+        remote_loopback_port: u16,
+    },
+    LoopbackTunnelData {
+        tunnel_id: String,
+        data_base64: String,
+        eof: bool,
+    },
+    LoopbackTunnelClosed {
+        tunnel_id: String,
+        reason: String,
     },
     SessionKicked {
         reason_code: String,
