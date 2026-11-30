@@ -1039,6 +1039,17 @@ pub enum SignalEnvelope {
     Heartbeat {
         device_id: String,
         targets: Vec<RemoteTargetSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        lan_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        wan_addrs: Vec<String>,
+    },
+    /// Application-layer `Message::Text` keepalive ACK from `KuKu Cloud` so CDN edge proxies
+    /// (e.g. Cloudflare, which terminates RFC 6455 `Ping`/`Pong` hop-by-hop) deliver real bytes
+    /// to client `reader.read()` every heartbeat cycle without triggering idle or dead-man drops.
+    HeartbeatAck {
+        #[serde(default)]
+        server_time_ms: u64,
     },
     DirectorySnapshot {
         nodes: Vec<MeshNodeSummary>,

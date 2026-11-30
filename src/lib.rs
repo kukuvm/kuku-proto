@@ -349,7 +349,20 @@ impl TargetCapabilities {
             }),
             desktop: None,
             terminal: None,
-            mcp: None,
+            mcp: Some(McpTargetCapabilities {
+                mcp_allowed: true,
+                allow_terminal_exec: false,
+                allow_file_read: true,
+                allow_file_write: true,
+                allow_screen_capture: true,
+                allow_gui_input: true,
+                supports_input_ack: true,
+                supports_a11y_tree: true,
+                supports_system_lock: true,
+                supports_unlock_channel: false,
+                supports_action_sequence: true,
+                missing_permissions_hint: None,
+            }),
         }
     }
 
@@ -688,6 +701,24 @@ pub enum KrpRpcRequest {
         target_id: String,
         #[serde(default)]
         max_width: u32,
+        /// Optional monitor-space region-of-interest crop (`docs/11` §8.3.1 & §10.1) to save
+        /// 65–90% bandwidth and vision tokens when inspecting a dialog or sub-region.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<CropRect>,
+        #[serde(default)]
+        mcp_origin: bool,
+    },
+    /// Queries the semantic accessibility / window control tree (`kuku_ui_tree`, `docs/11` §10.1 & §14 `T4`).
+    InspectUiTree {
+        target_id: String,
+        #[serde(default)]
+        max_depth: u8,
+        #[serde(default)]
+        max_nodes: u16,
+        #[serde(default)]
+        clickable_only: bool,
+        #[serde(default)]
+        mcp_origin: bool,
     },
     /// Dynamically tunes video quality, FPS, resolution ceiling, or bitrate mid-session.
     SetStreamQuality {
@@ -909,6 +940,37 @@ pub struct DisplayResolutionOption {
     pub is_native: bool,
 }
 
+/// Monitor-local pixel crop rectangle `[x, y, width, height]` for region-of-interest screen snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Semantic UI / accessibility node returned by `InspectUiTree` (`kuku_ui_tree`, `docs/11` §10.1).
+/// Password / secure-input values are strictly redacted (`"[REDACTED]"`) at the OS source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiNodeSummary {
+    pub id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub value: String,
+    /// Monitor-local pixel bounds `[x, y, width, height]` relative to `target_id`'s origin.
+    pub bounds: [i32; 4],
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub clickable: bool,
+    #[serde(default)]
+    pub depth: u8,
+}
+
 /// `ch-rpc` response / server-pushed event envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
@@ -982,6 +1044,23 @@ pub enum KrpRpcMessage {
         width: u32,
         height: u32,
         png_base64: String,
+        #[serde(default)]
+        source_width: u32,
+        #[serde(default)]
+        source_height: u32,
+        #[serde(default)]
+        frame_seq: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dhash64: Option<u64>,
+    },
+    UiTreeSnapshot {
+        target_id: String,
+        root_window: String,
+        monitor_width: u32,
+        monitor_height: u32,
+        nodes: Vec<UiNodeSummary>,
+        #[serde(default)]
+        truncated: bool,
     },
     FilesList {
         target_id: String,
