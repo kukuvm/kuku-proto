@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.8.0017";
+pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.8.0018";
 
 fn default_true() -> bool {
     true
@@ -116,49 +116,52 @@ fn default_stun_servers() -> Vec<String> {
     ]
 }
 fn default_stun_timeout_ms() -> u32 {
-    160
-}
-fn default_lan_probe_timeout_ms() -> u32 {
-    500
-}
-fn default_wan_probe_timeout_ms() -> u32 {
-    900
-}
-fn default_lan_head_start_ms() -> u32 {
-    120
-}
-fn default_ipv6_head_start_ms() -> u32 {
     140
 }
+fn default_lan_probe_timeout_ms() -> u32 {
+    650
+}
+fn default_wan_probe_timeout_ms() -> u32 {
+    1200
+}
+fn default_lan_head_start_ms() -> u32 {
+    260
+}
+fn default_ipv6_head_start_ms() -> u32 {
+    340
+}
+fn default_wan_ipv4_head_start_ms() -> u32 {
+    240
+}
 fn default_relay_tiebreak_ms() -> u32 {
-    120
+    400
 }
 fn default_wan_inflight_kb() -> u32 {
-    2048
+    640
 }
 fn default_lan_fps() -> u32 {
-    144
+    60
 }
 fn default_wan_fps() -> u32 {
-    90
+    60
 }
 fn default_relay_fps() -> u32 {
-    90
+    60
 }
 fn default_lan_bitrate_kbps() -> u32 {
-    24_000
+    20_000
 }
 fn default_wan_bitrate_kbps() -> u32 {
-    16_000
+    12_000
 }
 fn default_relay_bitrate_kbps() -> u32 {
-    14_000
+    6_000
 }
 fn default_wan_height_px() -> u32 {
     1080
 }
 fn default_multi_viewer_fps() -> u32 {
-    120
+    60
 }
 fn default_relay_parallel_lanes() -> u8 {
     4
@@ -203,7 +206,7 @@ pub struct DynamicNetworkProfile {
     pub lan_head_start_ms: u32,
     #[serde(default = "default_ipv6_head_start_ms")]
     pub ipv6_head_start_ms: u32,
-    #[serde(default)]
+    #[serde(default = "default_wan_ipv4_head_start_ms")]
     pub wan_ipv4_head_start_ms: u32,
     #[serde(default = "default_relay_tiebreak_ms")]
     pub relay_p2p_tiebreak_ms: u32,
@@ -213,7 +216,7 @@ pub struct DynamicNetworkProfile {
     pub enable_krp_udp_lan: bool,
     #[serde(default = "default_true")]
     pub enable_krp_udp_wan: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enable_relay_udp: bool,
     #[serde(default = "default_relay_parallel_lanes")]
     pub relay_parallel_lanes: u8,
@@ -269,11 +272,11 @@ impl Default for DynamicNetworkProfile {
             wan_probe_timeout_ms: default_wan_probe_timeout_ms(),
             lan_head_start_ms: default_lan_head_start_ms(),
             ipv6_head_start_ms: default_ipv6_head_start_ms(),
-            wan_ipv4_head_start_ms: 0,
+            wan_ipv4_head_start_ms: default_wan_ipv4_head_start_ms(),
             relay_p2p_tiebreak_ms: default_relay_tiebreak_ms(),
             enable_krp_udp_lan: true,
             enable_krp_udp_wan: true,
-            enable_relay_udp: false,
+            enable_relay_udp: true,
             relay_parallel_lanes: default_relay_parallel_lanes(),
             fec_enabled: true,
             wan_max_inflight_kb: default_wan_inflight_kb(),
