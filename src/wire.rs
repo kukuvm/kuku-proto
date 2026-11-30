@@ -24,12 +24,22 @@ pub const OP_INPUT_POINTER_MOUSE: u8 = 0x06;
 pub const OP_INPUT_WHEEL_SCROLL: u8 = 0x07;
 /// Downstream cursor shape sync (reserved for desktop remote control).
 pub const OP_CURSOR_SHAPE_SYNC: u8 = 0x08;
+/// Downstream native input injection acknowledgement (`docs/11` §5.2 & §8.3 Layer-2 receipt).
+pub const OP_INPUT_ACK: u8 = 0x09;
 /// Downstream video frame packet (`ch-video`).
 pub const OP_VIDEO_FRAME: u8 = 0x10;
 /// Upstream video frame acknowledgement & keyframe request (`ch-video` QoS feedback).
 pub const OP_VIDEO_ACK: u8 = 0x11;
 /// Downstream 12-byte pipeline stage latency & FEC/QoS telemetry packet (`ch-ctrl`).
 pub const OP_QOS_TELEMETRY: u8 = 0x12;
+/// Bidirectional raw PTY byte stream packet (`docs/11` §5.2).
+pub const OP_TERM_DATA: u8 = 0x20;
+/// Upstream terminal window resize (`TIOCSWINSZ` / `ResizePseudoConsole`) packet (`docs/11` §5.2).
+pub const OP_TERM_RESIZE: u8 = 0x21;
+/// Bidirectional credit-based flow-control window ACK (`docs/11` §5.2).
+pub const OP_TERM_ACK: u8 = 0x22;
+/// Out-of-band priority terminal signal (`SIGINT`, `SIGTERM`, `SIGKILL`, `SIGTSTP`, `SIGHUP`).
+pub const OP_TERM_SIGNAL: u8 = 0x23;
 /// Flag bit in `VideoFrameAck::flags` requesting an immediate keyframe (IDR / full frame).
 pub const VIDEO_ACK_FLAG_REQUEST_KEYFRAME: u8 = 0x01;
 /// Flag bit in `VideoFrameAck::flags` signaling UDP fragment loss observed by the receiver.
@@ -42,6 +52,13 @@ pub const VIDEO_ACK_LEN: usize = 8;
 pub const VIDEO_ACK_EXT_LEN: usize = 12;
 pub const QOS_TELEMETRY_LEN: usize = 12;
 pub const CURSOR_SHAPE_LEN: usize = 7;
+pub const INPUT_ACK_LEN: usize = 8;
+pub const TERM_DATA_HEADER_LEN: usize = 11;
+pub const TERM_RESIZE_LEN: usize = 11;
+pub const TERM_ACK_LEN: usize = 15;
+pub const TERM_SIGNAL_LEN: usize = 4;
+pub const MAX_TERM_DATA_CHUNK: usize = 32 * 1024;
+pub const DEFAULT_TERM_WINDOW_BYTES: u32 = 256 * 1024;
 
 /// Explicit session health & negotiation lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -698,6 +715,237 @@ impl QosPipelineTelemetry {
     }
 }
 
+/// Layer-2 native input injection status code (`OP_INPUT_ACK = 0x09`, `docs/11` §5.2 & §8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum InputAckStatus {
+    Acked = 1,
+    RejectedPaused = 2,
+    RejectedPermission = 3,
+    Unsupported = 4,
+}
+
+impl InputAckStatus {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Acked),
+            2 => Some(Self::RejectedPaused),
+            3 => Some(Self::RejectedPermission),
+            4 => Some(Self::Unsupported),
+            _ => None,
+        }
+    }
+}
+
+/// Compact 8-byte downstream native input injection receipt (`OP_INPUT_ACK = 0x09`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputAckPacket {
+    pub action_seq: u32,
+    pub status: InputAckStatus,
+    pub native_tenths_ms: u16,
+}
+
+impl InputAckPacket {
+    pub fn encode(&self) -> [u8; INPUT_ACK_LEN] {
+        let mut out = [0u8; INPUT_ACK_LEN];
+        out[0] = OP_INPUT_ACK;
+        out[1..5].copy_from_slice(&self.action_seq.to_le_bytes());
+        out[5] = self.status as u8;
+        out[6..8].copy_from_slice(&self.native_tenths_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < INPUT_ACK_LEN || packet[0] != OP_INPUT_ACK {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid input ack packet".into(),
+            ));
+        }
+        let status = InputAckStatus::from_u8(packet[5]).ok_or_else(|| {
+            KrpError::InvalidWirePacket(format!("unknown input ack status {}", packet[5]))
+        })?;
+        Ok(Self {
+            action_seq: u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]),
+            status,
+            native_tenths_ms: u16::from_le_bytes([packet[6], packet[7]]),
+        })
+    }
+}
+
+/// Encodes an `OP_TERM_DATA` (`0x20`) raw byte frame:
+/// `[0x20, term_num_u16_le(2B), stream_offset_u64_le(8B), raw_bytes...]`.
+pub fn encode_term_data(term_num: u16, stream_offset: u64, raw_bytes: &[u8]) -> Vec<u8> {
+    let capped = &raw_bytes[..raw_bytes.len().min(MAX_TERM_DATA_CHUNK)];
+    let mut out = Vec::with_capacity(TERM_DATA_HEADER_LEN + capped.len());
+    out.push(OP_TERM_DATA);
+    out.extend_from_slice(&term_num.to_le_bytes());
+    out.extend_from_slice(&stream_offset.to_le_bytes());
+    out.extend_from_slice(capped);
+    out
+}
+
+/// Decodes `(term_num, stream_offset, raw_bytes)` from an `OP_TERM_DATA` (`0x20`) frame without copying.
+pub fn decode_term_data(packet: &[u8]) -> Result<(u16, u64, &[u8]), KrpError> {
+    if packet.len() < TERM_DATA_HEADER_LEN || packet[0] != OP_TERM_DATA {
+        return Err(KrpError::InvalidWirePacket(
+            "invalid terminal data frame".into(),
+        ));
+    }
+    let term_num = u16::from_le_bytes([packet[1], packet[2]]);
+    let stream_offset = u64::from_le_bytes([
+        packet[3], packet[4], packet[5], packet[6], packet[7], packet[8], packet[9], packet[10],
+    ]);
+    let body = &packet[TERM_DATA_HEADER_LEN..];
+    if body.len() > MAX_TERM_DATA_CHUNK {
+        return Err(KrpError::InvalidWirePacket(
+            "terminal data chunk exceeds 32 KiB limit".into(),
+        ));
+    }
+    Ok((term_num, stream_offset, body))
+}
+
+/// 11-byte upstream terminal window resize frame (`OP_TERM_RESIZE = 0x21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermResizePacket {
+    pub term_num: u16,
+    pub cols: u16,
+    pub rows: u16,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+}
+
+impl TermResizePacket {
+    pub fn encode(&self) -> [u8; TERM_RESIZE_LEN] {
+        let mut out = [0u8; TERM_RESIZE_LEN];
+        out[0] = OP_TERM_RESIZE;
+        out[1..3].copy_from_slice(&self.term_num.to_le_bytes());
+        out[3..5].copy_from_slice(&self.cols.to_le_bytes());
+        out[5..7].copy_from_slice(&self.rows.to_le_bytes());
+        out[7..9].copy_from_slice(&self.pixel_width.to_le_bytes());
+        out[9..11].copy_from_slice(&self.pixel_height.to_le_bytes());
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < TERM_RESIZE_LEN || packet[0] != OP_TERM_RESIZE {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid terminal resize packet".into(),
+            ));
+        }
+        Ok(Self {
+            term_num: u16::from_le_bytes([packet[1], packet[2]]),
+            cols: u16::from_le_bytes([packet[3], packet[4]]),
+            rows: u16::from_le_bytes([packet[5], packet[6]]),
+            pixel_width: u16::from_le_bytes([packet[7], packet[8]]),
+            pixel_height: u16::from_le_bytes([packet[9], packet[10]]),
+        })
+    }
+}
+
+/// 15-byte bidirectional credit-based terminal flow-control ACK (`OP_TERM_ACK = 0x22`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermAckPacket {
+    pub term_num: u16,
+    pub consumed_offset: u64,
+    pub window_bytes: u32,
+}
+
+impl TermAckPacket {
+    pub fn encode(&self) -> [u8; TERM_ACK_LEN] {
+        let mut out = [0u8; TERM_ACK_LEN];
+        out[0] = OP_TERM_ACK;
+        out[1..3].copy_from_slice(&self.term_num.to_le_bytes());
+        out[3..11].copy_from_slice(&self.consumed_offset.to_le_bytes());
+        out[11..15].copy_from_slice(&self.window_bytes.to_le_bytes());
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < TERM_ACK_LEN || packet[0] != OP_TERM_ACK {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid terminal flow-control ack packet".into(),
+            ));
+        }
+        Ok(Self {
+            term_num: u16::from_le_bytes([packet[1], packet[2]]),
+            consumed_offset: u64::from_le_bytes([
+                packet[3], packet[4], packet[5], packet[6], packet[7], packet[8], packet[9],
+                packet[10],
+            ]),
+            window_bytes: u32::from_le_bytes([packet[11], packet[12], packet[13], packet[14]]),
+        })
+    }
+}
+
+/// Out-of-band terminal foreground process signal code (`OP_TERM_SIGNAL = 0x23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum TermSignalCode {
+    SigInt = 1,
+    SigTerm = 2,
+    SigKill = 3,
+    SigTstp = 4,
+    SigHup = 5,
+}
+
+impl TermSignalCode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::SigInt),
+            2 => Some(Self::SigTerm),
+            3 => Some(Self::SigKill),
+            4 => Some(Self::SigTstp),
+            5 => Some(Self::SigHup),
+            _ => None,
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_uppercase().as_str() {
+            "SIGINT" | "INT" | "CTRL_C" => Some(Self::SigInt),
+            "SIGTERM" | "TERM" => Some(Self::SigTerm),
+            "SIGKILL" | "KILL" => Some(Self::SigKill),
+            "SIGTSTP" | "TSTP" | "CTRL_Z" => Some(Self::SigTstp),
+            "SIGHUP" | "HUP" => Some(Self::SigHup),
+            _ => None,
+        }
+    }
+}
+
+/// 4-byte out-of-band priority terminal signal packet (`OP_TERM_SIGNAL = 0x23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermSignalPacket {
+    pub term_num: u16,
+    pub signal: TermSignalCode,
+}
+
+impl TermSignalPacket {
+    pub fn encode(&self) -> [u8; TERM_SIGNAL_LEN] {
+        let mut out = [0u8; TERM_SIGNAL_LEN];
+        out[0] = OP_TERM_SIGNAL;
+        out[1..3].copy_from_slice(&self.term_num.to_le_bytes());
+        out[3] = self.signal as u8;
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < TERM_SIGNAL_LEN || packet[0] != OP_TERM_SIGNAL {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid terminal signal packet".into(),
+            ));
+        }
+        let signal = TermSignalCode::from_u8(packet[3]).ok_or_else(|| {
+            KrpError::InvalidWirePacket(format!("unknown terminal signal code {}", packet[3]))
+        })?;
+        Ok(Self {
+            term_num: u16::from_le_bytes([packet[1], packet[2]]),
+            signal,
+        })
+    }
+}
+
 #[cfg(test)]
 mod telemetry_tests {
     use super::*;
@@ -731,5 +979,45 @@ mod telemetry_tests {
         assert!(!ack_dec.requests_keyframe());
         assert!(ack_dec.has_udp_loss_hint());
         assert!(ack_dec.has_fec_recovered());
+    }
+
+    #[test]
+    fn terminal_and_input_ack_wire_frames_roundtrip_exact_bytes() {
+        let in_ack = InputAckPacket {
+            action_seq: 1042,
+            status: InputAckStatus::Acked,
+            native_tenths_ms: 15,
+        };
+        assert_eq!(InputAckPacket::decode(&in_ack.encode()).unwrap(), in_ack);
+
+        // Partial multi-byte UTF-8 sequence (2 of 3 bytes of '远') must pass untouched!
+        let partial_utf8 = &[0x1b, b'[', b'3', b'2', b'm', 0xE8, 0xBF];
+        let data_frame = encode_term_data(7, 128_000, partial_utf8);
+        let (tnum, off, raw) = decode_term_data(&data_frame).unwrap();
+        assert_eq!(tnum, 7);
+        assert_eq!(off, 128_000);
+        assert_eq!(raw, partial_utf8);
+
+        let rsz = TermResizePacket {
+            term_num: 7,
+            cols: 132,
+            rows: 42,
+            pixel_width: 1056,
+            pixel_height: 756,
+        };
+        assert_eq!(TermResizePacket::decode(&rsz.encode()).unwrap(), rsz);
+
+        let tack = TermAckPacket {
+            term_num: 7,
+            consumed_offset: 262_144,
+            window_bytes: DEFAULT_TERM_WINDOW_BYTES,
+        };
+        assert_eq!(TermAckPacket::decode(&tack.encode()).unwrap(), tack);
+
+        let tsig = TermSignalPacket {
+            term_num: 7,
+            signal: TermSignalCode::from_name("SIGINT").unwrap(),
+        };
+        assert_eq!(TermSignalPacket::decode(&tsig.encode()).unwrap(), tsig);
     }
 }
