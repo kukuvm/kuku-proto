@@ -32,6 +32,8 @@ pub const OP_VIDEO_FRAME: u8 = 0x10;
 pub const OP_VIDEO_ACK: u8 = 0x11;
 /// Downstream 12-byte pipeline stage latency & FEC/QoS telemetry packet (`ch-ctrl`).
 pub const OP_QOS_TELEMETRY: u8 = 0x12;
+/// Downstream dedicated low-latency virtual audio packet (`ch-audio` / `UDP_PKT_AUDIO_FRAME`).
+pub const OP_AUDIO_FRAME: u8 = 0x13;
 /// Bidirectional raw PTY byte stream packet (`docs/11` §5.2).
 pub const OP_TERM_DATA: u8 = 0x20;
 /// Upstream terminal window resize (`TIOCSWINSZ` / `ResizePseudoConsole`) packet (`docs/11` §5.2).
@@ -48,6 +50,7 @@ pub const VIDEO_ACK_FLAG_UDP_LOSS_HINT: u8 = 0x02;
 pub const VIDEO_ACK_FLAG_FEC_RECOVERED: u8 = 0x04;
 
 pub const VIDEO_HEADER_LEN: usize = 24;
+pub const AUDIO_HEADER_LEN: usize = 16;
 pub const VIDEO_ACK_LEN: usize = 8;
 pub const VIDEO_ACK_EXT_LEN: usize = 12;
 pub const QOS_TELEMETRY_LEN: usize = 12;
@@ -1019,5 +1022,280 @@ mod telemetry_tests {
             signal: TermSignalCode::from_name("SIGINT").unwrap(),
         };
         assert_eq!(TermSignalPacket::decode(&tsig.encode()).unwrap(), tsig);
+    }
+
+    #[test]
+    fn ima_adpcm_stereo_audio_frame_roundtrip_and_silence_gate() {
+        let mut enc = ImaAdpcmStereoEncoder::new(24_000);
+        // Pure digital silence after 2 comfort frames returns None (0 KB/s idle audio!)
+        let silence = vec![0i16; 480 * 2];
+        assert!(enc.encode_frame(&silence).is_some());
+        assert!(enc.encode_frame(&silence).is_some());
+        assert!(enc.encode_frame(&silence).is_none());
+
+        // 440Hz + 880Hz stereo test wave
+        let mut pcm = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let t = i as f32 / 24_000.0;
+            let l = ((t * 440.0 * core::f32::consts::TAU).sin() * 14_000.0) as i16;
+            let r = ((t * 880.0 * core::f32::consts::TAU).cos() * 12_000.0) as i16;
+            pcm.push(l);
+            pcm.push(r);
+        }
+        let pkt = enc.encode_frame(&pcm).expect("non-silent frame must encode");
+        assert_eq!(pkt[0], OP_AUDIO_FRAME);
+        assert_eq!(pkt.len(), AUDIO_HEADER_LEN + 8 + 480);
+
+        let (hdr, decoded) = decode_audio_frame_to_interleaved_i16(&pkt).expect("decode audio");
+        assert_eq!(hdr.sample_rate_hz, 24_000);
+        assert_eq!(hdr.channels, 2);
+        assert_eq!(hdr.samples_per_channel, 480);
+        assert_eq!(decoded.len(), pcm.len());
+
+        let mse: f64 = pcm
+            .iter()
+            .zip(decoded.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (pcm.len() as f64);
+        assert!(mse.sqrt() < 950.0, "IMA-ADPCM stereo RMSE too high: {}", mse.sqrt());
+    }
+}
+
+pub const AUDIO_CODEC_PCM16_LE: u8 = 0;
+pub const AUDIO_CODEC_IMA_ADPCM_STEREO: u8 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioFrameHeader {
+    pub codec: u8,
+    pub channels: u8,
+    pub flags: u8,
+    pub sample_rate_hz: u32,
+    pub seq: u32,
+    pub samples_per_channel: u16,
+    pub payload_len: u16,
+}
+
+impl AudioFrameHeader {
+    pub fn encode(&self) -> [u8; AUDIO_HEADER_LEN] {
+        let mut out = [0u8; AUDIO_HEADER_LEN];
+        out[0] = OP_AUDIO_FRAME;
+        out[1] = self.codec;
+        out[2] = self.channels;
+        out[3] = self.flags;
+        out[4..8].copy_from_slice(&self.sample_rate_hz.to_le_bytes());
+        out[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        out[12..14].copy_from_slice(&self.samples_per_channel.to_le_bytes());
+        out[14..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, KrpError> {
+        if buf.len() < AUDIO_HEADER_LEN || buf[0] != OP_AUDIO_FRAME {
+            return Err(KrpError::InvalidWirePacket("invalid OP_AUDIO_FRAME header".into()));
+        }
+        let payload_len = u16::from_le_bytes([buf[14], buf[15]]);
+        if buf.len() < AUDIO_HEADER_LEN + usize::from(payload_len) {
+            return Err(KrpError::InvalidWirePacket("truncated OP_AUDIO_FRAME payload".into()));
+        }
+        Ok(Self {
+            codec: buf[1],
+            channels: buf[2],
+            flags: buf[3],
+            sample_rate_hz: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            seq: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            samples_per_channel: u16::from_le_bytes([buf[12], buf[13]]),
+            payload_len,
+        })
+    }
+}
+
+const IMA_INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+#[inline]
+fn ima_encode_nibble(sample: i16, pred: &mut i32, step_idx: &mut i32) -> u8 {
+    let step = IMA_STEP_TABLE[*step_idx as usize];
+    let mut diff = i32::from(sample) - *pred;
+    let mut nib: u8 = 0;
+    if diff < 0 {
+        nib = 8;
+        diff = -diff;
+    }
+    let mut vpdiff = step >> 3;
+    if diff >= step {
+        nib |= 4;
+        diff -= step;
+        vpdiff += step;
+    }
+    if diff >= (step >> 1) {
+        nib |= 2;
+        diff -= step >> 1;
+        vpdiff += step >> 1;
+    }
+    if diff >= (step >> 2) {
+        nib |= 1;
+        vpdiff += step >> 2;
+    }
+    if (nib & 8) != 0 {
+        *pred -= vpdiff;
+    } else {
+        *pred += vpdiff;
+    }
+    *pred = (*pred).clamp(-32768, 32767);
+    *step_idx = (*step_idx + i32::from(IMA_INDEX_TABLE[nib as usize])).clamp(0, 88);
+    nib
+}
+
+#[inline]
+fn ima_decode_nibble(nib: u8, pred: &mut i32, step_idx: &mut i32) -> i16 {
+    let step = IMA_STEP_TABLE[*step_idx as usize];
+    let mut vpdiff = step >> 3;
+    if (nib & 4) != 0 {
+        vpdiff += step;
+    }
+    if (nib & 2) != 0 {
+        vpdiff += step >> 1;
+    }
+    if (nib & 1) != 0 {
+        vpdiff += step >> 2;
+    }
+    if (nib & 8) != 0 {
+        *pred -= vpdiff;
+    } else {
+        *pred += vpdiff;
+    }
+    *pred = (*pred).clamp(-32768, 32767);
+    *step_idx = (*step_idx + i32::from(IMA_INDEX_TABLE[(nib & 0x0f) as usize])).clamp(0, 88);
+    *pred as i16
+}
+
+/// Stateful low-overhead Stereo IMA-ADPCM packetizer with automatic 0-KB/s digital silence gate.
+/// Each 20ms frame @ 24kHz (`480` stereo samples) encodes to `504 bytes` (`~201 kbps`), fitting
+/// inside a single unfragmented UDP datagram with self-healing per-packet predictor headers.
+#[derive(Debug, Clone)]
+pub struct ImaAdpcmStereoEncoder {
+    sample_rate_hz: u32,
+    seq: u32,
+    pred_l: i32,
+    idx_l: i32,
+    pred_r: i32,
+    idx_r: i32,
+    silent_tail_left: u8,
+}
+
+impl ImaAdpcmStereoEncoder {
+    pub fn new(sample_rate_hz: u32) -> Self {
+        Self {
+            sample_rate_hz: sample_rate_hz.clamp(8_000, 48_000),
+            seq: 0,
+            pred_l: 0,
+            idx_l: 0,
+            pred_r: 0,
+            idx_r: 0,
+            silent_tail_left: 2,
+        }
+    }
+
+    pub fn encode_frame(&mut self, interleaved_stereo: &[i16]) -> Option<Vec<u8>> {
+        let frames = interleaved_stereo.len() / 2;
+        if frames == 0 || frames > 4096 {
+            return None;
+        }
+        let peak = interleaved_stereo
+            .iter()
+            .fold(0i32, |acc, &s| acc.max(i32::from(s).abs()));
+        if peak <= 3 {
+            if self.silent_tail_left == 0 {
+                self.pred_l = 0;
+                self.idx_l = 0;
+                self.pred_r = 0;
+                self.idx_r = 0;
+                return None;
+            }
+            self.silent_tail_left -= 1;
+        } else {
+            self.silent_tail_left = 2;
+        }
+
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
+        let payload_len = (8 + frames) as u16;
+        let hdr = AudioFrameHeader {
+            codec: AUDIO_CODEC_IMA_ADPCM_STEREO,
+            channels: 2,
+            flags: 0,
+            sample_rate_hz: self.sample_rate_hz,
+            seq: self.seq,
+            samples_per_channel: frames as u16,
+            payload_len,
+        };
+        let mut out = Vec::with_capacity(AUDIO_HEADER_LEN + 8 + frames);
+        out.extend_from_slice(&hdr.encode());
+        out.extend_from_slice(&(self.pred_l as i16).to_le_bytes());
+        out.push(self.idx_l as u8);
+        out.push(0);
+        out.extend_from_slice(&(self.pred_r as i16).to_le_bytes());
+        out.push(self.idx_r as u8);
+        out.push(0);
+
+        for pair in interleaved_stereo.chunks_exact(2) {
+            let nl = ima_encode_nibble(pair[0], &mut self.pred_l, &mut self.idx_l);
+            let nr = ima_encode_nibble(pair[1], &mut self.pred_r, &mut self.idx_r);
+            out.push((nl & 0x0f) | ((nr & 0x0f) << 4));
+        }
+        Some(out)
+    }
+}
+
+pub fn decode_audio_frame_to_interleaved_i16(
+    buf: &[u8],
+) -> Result<(AudioFrameHeader, Vec<i16>), KrpError> {
+    let hdr = AudioFrameHeader::decode(buf)?;
+    let frames = usize::from(hdr.samples_per_channel);
+    let payload = &buf[AUDIO_HEADER_LEN..AUDIO_HEADER_LEN + usize::from(hdr.payload_len)];
+    match hdr.codec {
+        AUDIO_CODEC_IMA_ADPCM_STEREO => {
+            if payload.len() < 8 + frames {
+                return Err(KrpError::InvalidWirePacket("short IMA-ADPCM payload".into()));
+            }
+            let mut pred_l = i32::from(i16::from_le_bytes([payload[0], payload[1]]));
+            let mut idx_l = i32::from(payload[2]).clamp(0, 88);
+            let mut pred_r = i32::from(i16::from_le_bytes([payload[4], payload[5]]));
+            let mut idx_r = i32::from(payload[6]).clamp(0, 88);
+            let mut out = Vec::with_capacity(frames * 2);
+            for &b in &payload[8..8 + frames] {
+                out.push(ima_decode_nibble(b & 0x0f, &mut pred_l, &mut idx_l));
+                out.push(ima_decode_nibble((b >> 4) & 0x0f, &mut pred_r, &mut idx_r));
+            }
+            Ok((hdr, out))
+        }
+        AUDIO_CODEC_PCM16_LE => {
+            let ch = usize::from(hdr.channels.max(1));
+            let need = frames * ch * 2;
+            if payload.len() < need {
+                return Err(KrpError::InvalidWirePacket("short PCM16 payload".into()));
+            }
+            let mut out = Vec::with_capacity(frames * ch);
+            for pair in payload[..need].chunks_exact(2) {
+                out.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            Ok((hdr, out))
+        }
+        other => Err(KrpError::InvalidWirePacket(format!(
+            "unsupported audio codec {other}"
+        ))),
     }
 }
