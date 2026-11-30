@@ -179,12 +179,16 @@ pub struct DesktopTargetCapabilities {
     pub monitor_count: u8,
     pub supports_session_lock: bool,
     pub supports_uac_elevation: bool,
+    #[serde(default)]
+    pub is_virtual: bool,
+    #[serde(default)]
+    pub supports_virtual_display: bool,
 }
 
 /// Remote PTY terminal & fast command execution capabilities (`docs/11` §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalTargetCapabilities {
-    /// `"unix_pty"` | `"windows_conpty"`
+    /// `"kuku_mux"` | `"unix_pty"` | `"windows_conpty"`
     pub pty_backend: String,
     pub available_shells: Vec<String>,
     pub default_shell: String,
@@ -193,11 +197,17 @@ pub struct TerminalTargetCapabilities {
     pub supports_loopback_tunnel: bool,
     /// `"sandbox_shared"` | `"user_home"` | `"full_filesystem"`
     pub filesystem_scope: String,
+    #[serde(default)]
+    pub mux_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mux_version: Option<String>,
+    #[serde(default)]
+    pub supports_local_co_view: bool,
 }
 
 impl TerminalTargetCapabilities {
     pub fn for_node_kind(kind: RemoteNodeKind, filesystem_scope: &str) -> Self {
-        let (pty_backend, available_shells, default_shell) = match kind {
+        let (pty_backend, available_shells, default_shell, supports_local_co_view) = match kind {
             RemoteNodeKind::WindowsDesktop => (
                 "windows_conpty".to_owned(),
                 vec![
@@ -207,16 +217,25 @@ impl TerminalTargetCapabilities {
                     "wsl".to_owned(),
                 ],
                 "powershell".to_owned(),
+                true,
             ),
             RemoteNodeKind::MacOsDesktop => (
                 "unix_pty".to_owned(),
                 vec!["zsh".to_owned(), "bash".to_owned(), "sh".to_owned()],
                 "zsh".to_owned(),
+                true,
+            ),
+            RemoteNodeKind::LinuxDesktop => (
+                "unix_pty".to_owned(),
+                vec!["bash".to_owned(), "zsh".to_owned(), "sh".to_owned()],
+                "bash".to_owned(),
+                true,
             ),
             _ => (
                 "unix_pty".to_owned(),
                 vec!["bash".to_owned(), "zsh".to_owned(), "sh".to_owned()],
                 "bash".to_owned(),
+                false,
             ),
         };
         Self {
@@ -227,6 +246,9 @@ impl TerminalTargetCapabilities {
             supports_exec_command: true,
             supports_loopback_tunnel: true,
             filesystem_scope: filesystem_scope.to_owned(),
+            mux_available: false,
+            mux_version: None,
+            supports_local_co_view,
         }
     }
 }
@@ -410,6 +432,13 @@ impl TargetCapabilities {
                 monitor_count: monitor_count.max(1),
                 supports_session_lock: true,
                 supports_uac_elevation: matches!(kind, RemoteNodeKind::WindowsDesktop),
+                is_virtual: false,
+                supports_virtual_display: matches!(
+                    kind,
+                    RemoteNodeKind::MacOsDesktop
+                        | RemoteNodeKind::WindowsDesktop
+                        | RemoteNodeKind::LinuxDesktop
+                ),
             }),
             terminal: Some(TerminalTargetCapabilities::for_node_kind(kind, "user_home")),
             mcp: Some(McpTargetCapabilities {
@@ -694,6 +723,40 @@ pub enum KrpRpcRequest {
         width: u32,
         height: u32,
     },
+    /// Dynamically creates an extended virtual display on the controlled desktop host.
+    CreateVirtualDisplay {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        refresh_rate: u32,
+        #[serde(default)]
+        hi_dpi: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Removes a previously created virtual display (`target_id` or `"all"`).
+    RemoveVirtualDisplay {
+        target_id: String,
+    },
+    /// Stage 1 & 2 terminal preflight: probes session multiplexer (`kuku-mux`) version, shell availability,
+    /// desktop login status, and OS lock-screen state (`docs/11` §6).
+    CheckTerminalEnvironment {
+        target_id: String,
+    },
+    /// Verifies host OS account password or security credential to authorize terminal sessions while
+    /// the host screen is locked (without unlocking the physical desktop when `unlock_desktop == false`).
+    VerifyTerminalAccess {
+        target_id: String,
+        credential: String,
+        #[serde(default)]
+        unlock_desktop: bool,
+    },
+    /// Attaches a visible local terminal window (`Terminal.app` / `Windows Terminal` / desktop terminal)
+    /// on the controlled host to `term_id` for dual-end real-time co-viewing.
+    OpenLocalTerminalCoView {
+        target_id: String,
+        term_id: String,
+    },
     /// Lists all active, detached-persistent, and exited-tombstone PTY sessions on `target_id` (`docs/11` §5.3).
     ListTerminals {
         target_id: String,
@@ -944,6 +1007,29 @@ pub enum KrpRpcMessage {
         current: (u32, u32),
         original: (u32, u32),
         modes: Vec<DisplayResolutionOption>,
+    },
+    TerminalEnvironment {
+        target_id: String,
+        ready: bool,
+        mux_backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mux_version: Option<String>,
+        available_shells: Vec<String>,
+        default_shell: String,
+        user_logged_in: bool,
+        screen_locked: bool,
+        access_verified: bool,
+        supports_local_co_view: bool,
+        os_platform: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+    TerminalAccessResult {
+        target_id: String,
+        verified: bool,
+        attempts_used: u8,
+        max_attempts: u8,
+        message: String,
     },
     TerminalAttached {
         target_id: String,
