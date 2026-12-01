@@ -8,6 +8,7 @@
 
 pub mod cloud;
 pub mod crash;
+pub mod diag;
 pub mod policy;
 pub mod url;
 pub mod wire;
@@ -44,6 +45,11 @@ pub use crash::{
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use crash::{run_crash_watchdog_blocking, spawn_detached_crash_watchdog};
+pub use diag::{
+    DIAG_LOG_ANDROID_TAG, DiagLevel, DiagnosticLogSnapshot, clear_diagnostic_logs,
+    get_diagnostic_log_snapshot, init_diagnostic_logger, record_diag, scrub_diagnostic_local_text,
+    scrub_diagnostic_upload_text,
+};
 pub use policy::{DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
