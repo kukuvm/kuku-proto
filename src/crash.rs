@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -367,9 +367,9 @@ struct InProcessGuardState {
 
 static GUARD_STATE: OnceLock<InProcessGuardState> = OnceLock::new();
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
 static mut POSIX_SIGNAL_FILE_PATH: [u8; 512] = [0u8; 512];
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
 static mut POSIX_SIGNAL_PATH_LEN: usize = 0;
 
 #[cfg(target_os = "windows")]
@@ -546,7 +546,7 @@ pub fn init_in_process_crash_hooks(product: &str, app_version: &str, data_dir: &
     }));
 
     // 2. Install async-signal-safe POSIX fatal signal handler (`SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGILL`, `SIGFPE`)
-    #[cfg(all(unix, not(target_os = "android"), not(target_os = "ios")))]
+    #[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
     unsafe {
         let sig_path = crash_dir.join(format!("signal_{pid}.txt"));
         let path_bytes = sig_path.to_string_lossy();
@@ -704,7 +704,7 @@ pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
     }
     let exit_code = wait_for_parent_process(parent_pid);
     // Give any in-flight flush 60ms to finish closing descriptors
-    std::thread::sleep(Duration::from_millis(60));
+    std::thread::sleep(std::time::Duration::from_millis(60));
 
     let active_path = crash_dir.join(format!("active_{parent_pid}.json"));
     let panic_path = crash_dir.join(format!("crash_{parent_pid}.json"));
@@ -820,6 +820,7 @@ pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn describe_abnormal_exit_code(code: u32) -> String {
     match code {
         0xC000_0005 => "0xC0000005 (STATUS_ACCESS_VIOLATION)".into(),
@@ -879,14 +880,26 @@ pub fn load_pending_crash_report(
             if pid_part != 0 && pid_part != cur_pid {
                 if let Ok(bytes) = fs::read(&path) {
                     if let Ok(p) = serde_json::from_slice::<CapturedPanicRecord>(&bytes) {
+                        let active_path = crash_dir.join(format!("active_{pid_part}.json"));
+                        let active_marker: Option<ActiveSessionMarker> = fs::read(&active_path)
+                            .ok()
+                            .and_then(|b| serde_json::from_slice(&b).ok());
+                        let (product, app_version, breadcrumbs_scrubbed) = match active_marker {
+                            Some(m) => (m.product, m.app_version, m.breadcrumbs),
+                            None => (
+                                "kuku-remote".to_owned(),
+                                crate::KUKU_APP_DISPLAY_VERSION.to_owned(),
+                                Vec::new(),
+                            ),
+                        };
                         let _ = fs::remove_file(&path);
-                        let _ = fs::remove_file(crash_dir.join(format!("active_{pid_part}.json")));
+                        let _ = fs::remove_file(&active_path);
                         let rep_id = random_report_id();
                         let pending_path = crash_dir.join(format!("pending_{rep_id}.json"));
                         let rep = LocalCrashPendingReport {
                             report_id: rep_id,
-                            product: "kuku-remote".into(),
-                            app_version: crate::KUKU_APP_DISPLAY_VERSION.to_owned(),
+                            product,
+                            app_version,
                             crash_kind: p.crash_kind,
                             signal_or_code: p.signal_or_code,
                             error_summary: p.error_summary,
@@ -894,7 +907,7 @@ pub fn load_pending_crash_report(
                             backtrace_scrubbed: p.backtrace_scrubbed,
                             uptime_secs: p.uptime_secs,
                             occurred_at_ms: p.occurred_at_ms,
-                            breadcrumbs_scrubbed: Vec::new(),
+                            breadcrumbs_scrubbed,
                             env_preview: collect_local_environment_preview(),
                             pending_file_path: Some(pending_path.to_string_lossy().into_owned()),
                         };
@@ -927,7 +940,7 @@ pub fn remove_pending_crash_report(report_id: &str, data_dir: &Path, explicit_pa
     }
 }
 
-#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios")))]
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
 unsafe fn install_posix_crash_handlers() {
     extern "C" fn posix_crash_handler(sig: libc::c_int) {
         unsafe {
@@ -983,7 +996,7 @@ fn wait_for_parent_process(parent_pid: u32) -> Option<i32> {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(250));
     }
     None
 }
@@ -1154,5 +1167,54 @@ mod tests {
         assert!(req.breadcrumbs.is_empty(), "breadcrumbs must be stripped when not consented");
         assert!(req.user_note.is_none(), "user_note must be stripped when not consented");
         assert!(req.location.as_deref().unwrap().contains("/Users/<USER>"));
+    }
+
+    #[test]
+    fn load_pending_crash_report_preserves_active_marker_product_and_breadcrumbs() {
+        let tmp = std::env::temp_dir().join(format!(
+            "kuku-crash-fallback-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let crash_dir = tmp.join("crash_guard");
+        fs::create_dir_all(&crash_dir).unwrap();
+
+        let dead_pid = 999_999u32;
+        let marker = ActiveSessionMarker {
+            pid: dead_pid,
+            product: "kukuvm".into(),
+            app_version: "0.1.8.0022".into(),
+            started_at_ms: 1_700_000_000_000,
+            breadcrumbs: vec!["[+2s] vm_boot:api34".into()],
+        };
+        let panic_rec = CapturedPanicRecord {
+            crash_kind: "rust_panic".into(),
+            signal_or_code: Some("panic!".into()),
+            error_summary: "simulated mobile/fallback crash".into(),
+            location: Some("src/lib.rs:42:5".into()),
+            backtrace_scrubbed: None,
+            uptime_secs: 12,
+            occurred_at_ms: 1_700_000_012_000,
+        };
+        fs::write(
+            crash_dir.join(format!("active_{dead_pid}.json")),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            crash_dir.join(format!("crash_{dead_pid}.json")),
+            serde_json::to_vec(&panic_rec).unwrap(),
+        )
+        .unwrap();
+
+        let recovered = load_pending_crash_report(None, &tmp).expect("should recover crash");
+        assert_eq!(recovered.product, "kukuvm");
+        assert_eq!(recovered.app_version, "0.1.8.0022");
+        assert_eq!(
+            recovered.breadcrumbs_scrubbed,
+            vec!["[+2s] vm_boot:api34".to_owned()]
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
