@@ -311,7 +311,7 @@ fn resolve_android_external_diag_dir(data_dir: &Path) -> (Option<PathBuf>, Optio
                 return (Some(p), Some(pkg));
             }
         }
-        return (None, Some(pkg));
+        (None, Some(pkg))
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -350,8 +350,8 @@ fn mirror_to_android_logcat(_level: DiagLevel, _category: &str, _msg: &str) {}
 fn append_line_with_rotation(dir: &Path, line: &str) {
     let active = dir.join(ACTIVE_LOG_NAME);
     let rotated = dir.join(ROTATED_LOG_NAME);
-    if let Ok(meta) = fs::metadata(&active) {
-        if meta.len() >= MAX_SEGMENT_BYTES {
+    if let Ok(meta) = fs::metadata(&active)
+        && meta.len() >= MAX_SEGMENT_BYTES {
             let _ = fs::remove_file(&rotated);
             let _ = fs::rename(&active, &rotated);
             let rot_line = format!(
@@ -361,7 +361,6 @@ fn append_line_with_rotation(dir: &Path, line: &str) {
             );
             let _ = fs::write(&active, rot_line.as_bytes());
         }
-    }
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&active) {
         let _ = f.write_all(line.as_bytes());
         let _ = f.write_all(b"\n");
@@ -463,18 +462,17 @@ fn emit_formatted_line(inner: &mut DiagInner, level: DiagLevel, category: &str, 
     mirror_to_android_logcat(level, category, clean_msg);
 
     inner.write_count = inner.write_count.saturating_add(1);
-    if inner.write_count % GC_EVERY_N_WRITES == 0 {
+    if inner.write_count.is_multiple_of(GC_EVERY_N_WRITES) {
         run_gc(inner);
     }
 }
 
 fn flush_dedup_streak(inner: &mut DiagInner) {
-    if let Some(streak) = inner.last_dedup.take() {
-        if streak.repeats > 0 {
+    if let Some(streak) = inner.last_dedup.take()
+        && streak.repeats > 0 {
             let summary = format!("{} (repeated {} more times)", streak.message, streak.repeats);
             emit_formatted_line(inner, streak.level, &streak.category, &summary);
         }
-    }
 }
 
 /// Initializes the global auto-rotating diagnostic logger, hydrates previous-session rings,
@@ -554,8 +552,8 @@ pub fn record_diag(level: DiagLevel, category: &str, message: &str) {
     };
 
     let now = Instant::now();
-    if let Some(ref mut prev) = inner.last_dedup {
-        if prev.level == level
+    if let Some(ref mut prev) = inner.last_dedup
+        && prev.level == level
             && prev.category == cat
             && prev.message == clean_msg
             && now.saturating_duration_since(prev.started_at) <= DEDUP_WINDOW
@@ -563,7 +561,6 @@ pub fn record_diag(level: DiagLevel, category: &str, message: &str) {
             prev.repeats = prev.repeats.saturating_add(1);
             return;
         }
-    }
     flush_dedup_streak(&mut inner);
     emit_formatted_line(&mut inner, level, cat, &clean_msg);
     inner.last_dedup = Some(DedupStreak {
@@ -622,7 +619,7 @@ pub fn get_diagnostic_log_snapshot(
         let mut missing_alerts: Vec<String> = inner
             .sticky_alerts
             .iter()
-            .filter(|alert| !recent_full.iter().any(|r| *r == *alert))
+            .filter(|alert| !recent_full.contains(alert))
             .cloned()
             .collect();
         if missing_alerts.len() > max_sticky_prepend {

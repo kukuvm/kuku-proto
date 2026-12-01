@@ -1080,6 +1080,7 @@ pub struct UiNodeSummary {
 /// `ch-rpc` response / server-pushed event envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum KrpRpcMessage {
     Welcome {
         host_id: String,
