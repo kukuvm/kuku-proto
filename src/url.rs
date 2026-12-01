@@ -35,16 +35,14 @@ impl RemoteAppLaunchUri {
         if let Some(ref ori) = self.orientation {
             parts.push(format!("orientation={}", percent_encode(ori)));
         }
-        if let Some(ref title) = self.title {
-            if !title.trim().is_empty() {
+        if let Some(ref title) = self.title
+            && !title.trim().is_empty() {
                 parts.push(format!("title={}", percent_encode(title)));
             }
-        }
-        if let Some(ref addr) = self.addr {
-            if !addr.trim().is_empty() {
+        if let Some(ref addr) = self.addr
+            && !addr.trim().is_empty() {
                 parts.push(format!("addr={}", percent_encode(addr)));
             }
-        }
         format!("kukuremote://launch?{}", parts.join("&"))
     }
 

@@ -371,6 +371,10 @@ static GUARD_STATE: OnceLock<InProcessGuardState> = OnceLock::new();
 static mut POSIX_SIGNAL_FILE_PATH: [u8; 512] = [0u8; 512];
 #[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
 static mut POSIX_SIGNAL_PATH_LEN: usize = 0;
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
+static mut POSIX_ACTIVE_FILE_PATH: [u8; 512] = [0u8; 512];
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
+static mut POSIX_ACTIVE_PATH_LEN: usize = 0;
 
 #[cfg(target_os = "windows")]
 static mut WIN_SIGNAL_FILE_PATH_W: [u16; 520] = [0u16; 520];
@@ -546,8 +550,23 @@ pub fn init_in_process_crash_hooks(product: &str, app_version: &str, data_dir: &
     }));
 
     // 2. Install async-signal-safe POSIX fatal signal handler (`SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGILL`, `SIGFPE`)
+    //    plus graceful exit unlink handler (`SIGTERM`, `SIGINT`, `SIGHUP`) so OS shutdown/pkill never triggers
+    //    false-positive Crash Report Dialogs.
     #[cfg(all(unix, not(target_os = "android"), not(target_os = "ios"), not(target_env = "ohos")))]
     unsafe {
+        let active_str = active_file.to_string_lossy();
+        let abytes = active_str.as_bytes();
+        if abytes.len() + 1 < 512 {
+            std::ptr::copy_nonoverlapping(
+                abytes.as_ptr(),
+                std::ptr::addr_of_mut!(POSIX_ACTIVE_FILE_PATH).cast::<u8>(),
+                abytes.len(),
+            );
+            *std::ptr::addr_of_mut!(POSIX_ACTIVE_FILE_PATH)
+                .cast::<u8>()
+                .add(abytes.len()) = 0;
+            POSIX_ACTIVE_PATH_LEN = abytes.len();
+        }
         let sig_path = crash_dir.join(format!("signal_{pid}.txt"));
         let path_bytes = sig_path.to_string_lossy();
         let bytes = path_bytes.as_bytes();
@@ -805,9 +824,9 @@ pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
         pending_file_path: Some(pending_path.to_string_lossy().into_owned()),
     };
 
-    if let Ok(bytes) = serde_json::to_vec_pretty(&pending) {
-        if fs::write(&pending_path, bytes).is_ok() {
-            if let Ok(exe) = std::env::current_exe() {
+    if let Ok(bytes) = serde_json::to_vec_pretty(&pending)
+        && fs::write(&pending_path, bytes).is_ok()
+            && let Ok(exe) = std::env::current_exe() {
                 let mut dlg = std::process::Command::new(exe);
                 dlg.arg("--crash-dialog")
                     .arg(pending_path.as_os_str())
@@ -816,8 +835,6 @@ pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
                     .stderr(std::process::Stdio::null());
                 let _ = dlg.spawn();
             }
-        }
-    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -840,14 +857,12 @@ pub fn load_pending_crash_report(
     explicit_file: Option<&Path>,
     data_dir: &Path,
 ) -> Option<LocalCrashPendingReport> {
-    if let Some(p) = explicit_file {
-        if let Ok(bytes) = fs::read(p) {
-            if let Ok(mut rep) = serde_json::from_slice::<LocalCrashPendingReport>(&bytes) {
+    if let Some(p) = explicit_file
+        && let Ok(bytes) = fs::read(p)
+            && let Ok(mut rep) = serde_json::from_slice::<LocalCrashPendingReport>(&bytes) {
                 rep.pending_file_path = Some(p.to_string_lossy().into_owned());
                 return Some(rep);
             }
-        }
-    }
     let crash_dir = data_dir.join("crash_guard");
     let entries = fs::read_dir(&crash_dir).ok()?;
     let mut newest: Option<(u64, PathBuf, LocalCrashPendingReport)> = None;
@@ -859,8 +874,8 @@ pub fn load_pending_crash_report(
             continue;
         };
         if fname.starts_with("pending_") && fname.ends_with(".json") {
-            if let Ok(bytes) = fs::read(&path) {
-                if let Ok(mut rep) = serde_json::from_slice::<LocalCrashPendingReport>(&bytes) {
+            if let Ok(bytes) = fs::read(&path)
+                && let Ok(mut rep) = serde_json::from_slice::<LocalCrashPendingReport>(&bytes) {
                     rep.pending_file_path = Some(path.to_string_lossy().into_owned());
                     if newest
                         .as_ref()
@@ -869,7 +884,6 @@ pub fn load_pending_crash_report(
                         newest = Some((rep.occurred_at_ms, path, rep));
                     }
                 }
-            }
         } else if fname.starts_with("crash_") && fname.ends_with(".json") {
             // Mobile / unmonitored leftover panic file from a dead PID
             let pid_part = fname
@@ -877,9 +891,9 @@ pub fn load_pending_crash_report(
                 .trim_end_matches(".json")
                 .parse::<u32>()
                 .unwrap_or(0);
-            if pid_part != 0 && pid_part != cur_pid {
-                if let Ok(bytes) = fs::read(&path) {
-                    if let Ok(p) = serde_json::from_slice::<CapturedPanicRecord>(&bytes) {
+            if pid_part != 0 && pid_part != cur_pid
+                && let Ok(bytes) = fs::read(&path)
+                    && let Ok(p) = serde_json::from_slice::<CapturedPanicRecord>(&bytes) {
                         let active_path = crash_dir.join(format!("active_{pid_part}.json"));
                         let active_marker: Option<ActiveSessionMarker> = fs::read(&active_path)
                             .ok()
@@ -916,8 +930,6 @@ pub fn load_pending_crash_report(
                         }
                         return Some(rep);
                     }
-                }
-            }
         }
     }
     newest.map(|(_, _, r)| r)
@@ -965,6 +977,24 @@ unsafe fn install_posix_crash_handlers() {
             }
             libc::signal(sig, libc::SIG_DFL);
             libc::raise(sig);
+        }
+    }
+
+    extern "C" fn posix_graceful_exit_handler(sig: libc::c_int) {
+        unsafe {
+            if POSIX_ACTIVE_PATH_LEN > 0 {
+                let _ = libc::unlink(
+                    std::ptr::addr_of!(POSIX_ACTIVE_FILE_PATH).cast::<libc::c_char>(),
+                );
+            }
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+
+    for &sig in &[libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        unsafe {
+            libc::signal(sig, posix_graceful_exit_handler as *const () as libc::sighandler_t);
         }
     }
 

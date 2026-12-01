@@ -273,32 +273,28 @@ impl Default for RelayTransportCapabilities {
 /// - `{sid}__raw` / `{sid}__raw_{0..15}` -> `(sid, Some("raw:{idx}"))`
 pub fn split_relay_substream_sid(raw_sid: &str) -> (&str, Option<String>) {
     let clean = raw_sid.trim();
-    if let Some(base) = clean.strip_suffix("__media") {
-        if !base.is_empty() {
+    if let Some(base) = clean.strip_suffix("__media")
+        && !base.is_empty() {
             return (base, Some("media:0".to_owned()));
         }
-    }
-    if let Some((base, idx_str)) = clean.rsplit_once("__media_") {
-        if !base.is_empty()
+    if let Some((base, idx_str)) = clean.rsplit_once("__media_")
+        && !base.is_empty()
             && let Ok(idx) = idx_str.parse::<u8>()
             && idx < 16
         {
             return (base, Some(format!("media:{idx}")));
         }
-    }
-    if let Some(base) = clean.strip_suffix("__raw") {
-        if !base.is_empty() {
+    if let Some(base) = clean.strip_suffix("__raw")
+        && !base.is_empty() {
             return (base, Some("raw:0".to_owned()));
         }
-    }
-    if let Some((base, idx_str)) = clean.rsplit_once("__raw_") {
-        if !base.is_empty()
+    if let Some((base, idx_str)) = clean.rsplit_once("__raw_")
+        && !base.is_empty()
             && let Ok(idx) = idx_str.parse::<u8>()
             && idx < 16
         {
             return (base, Some(format!("raw:{idx}")));
         }
-    }
     (clean, None)
 }
 
