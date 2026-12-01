@@ -7,6 +7,7 @@
 //! 3. `services/KuKu Cloud` (100% Rust Account, Signaling, Relay & Admin Console)
 
 pub mod cloud;
+pub mod crash;
 pub mod policy;
 pub mod url;
 pub mod wire;
@@ -34,6 +35,15 @@ pub use cloud::{
     parse_semver_triple, private_node_scope_id, split_relay_substream_sid,
     validate_self_hosted_access_key, ws_to_http_base,
 };
+pub use crash::{
+    AnonymousCrashReportRequest, AnonymousCrashReportResponse, CRASH_REPORT_API_PATH,
+    CrashEnvironmentMetadata, DEFAULT_CRASH_REPORT_API_ORIGIN, LocalCrashPendingReport,
+    collect_local_environment_preview, compute_crash_fingerprint, init_in_process_crash_hooks,
+    load_pending_crash_report, mark_clean_process_exit, record_component_crash,
+    record_crash_breadcrumb, remove_pending_crash_report, scrub_crash_text,
+};
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub use crash::{run_crash_watchdog_blocking, spawn_detached_crash_watchdog};
 pub use policy::{DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
@@ -74,7 +84,7 @@ pub enum KrpError {
     QuotaExceeded(String),
 }
 
-/// Execution node kind (`docs/08` §4.3 & `docs/11` §5.1).
+/// Execution node kind (`docs/08` §4.3, `docs/11` §5.1 & `docs/12` §1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RemoteNodeKind {
@@ -85,6 +95,10 @@ pub enum RemoteNodeKind {
     LinuxDesktop,
     /// Headless Linux server daemon (`kuku-remote-agent`, zero X11/Wayland/GUI dependency).
     LinuxServer,
+    /// HarmonyOS NEXT (5.0/6.0+) phone or tablet (`OH_AVScreenCapture` view-only remote assist).
+    HarmonyOsMobile,
+    /// HarmonyOS PC / `2in1` laptop (`OH_AVScreenCapture` + `OH_Input` when `CONTROL_DEVICE` granted).
+    HarmonyOsDesktop,
 }
 
 impl RemoteNodeKind {
@@ -502,6 +516,88 @@ impl TargetCapabilities {
                 supports_action_sequence: false,
                 ..mcp
             }),
+        }
+    }
+
+    /// Capabilities advertised by a HarmonyOS NEXT (5.0/6.0+) phone or tablet (`docs/12` §1.2).
+    ///
+    /// StarShield sandboxes forbid global touch injection on retail HarmonyOS mobile apps, so
+    /// `multitouch_slots` is truthfully reported as `0` (View-Only Remote Assist + file/clipboard sync).
+    pub fn for_harmonyos_mobile_assist(max_hz: u32) -> Self {
+        Self {
+            node_kind: RemoteNodeKind::HarmonyOsMobile,
+            media: MediaCapabilities {
+                codecs: vec![
+                    VideoFrameCodec::HevcAnnexB,
+                    VideoFrameCodec::H264AnnexB,
+                    VideoFrameCodec::ZlibRgb565,
+                    VideoFrameCodec::ZlibRgba,
+                ],
+                supports_yuv444: false,
+                supports_audio_capture: true,
+                max_refresh_rate: max_hz.clamp(30, 120),
+            },
+            input: InputCapabilities {
+                multitouch_slots: 0,
+                hid_keyboard: false,
+                gamepad: false,
+                relative_mouse: false,
+                cursor_shape_sync: false,
+            },
+            transfer: TransferCapabilities {
+                clipboard_sync: true,
+                chunked_file_transfer: true,
+            },
+            android: None,
+            desktop: None,
+            terminal: None,
+            mcp: None,
+        }
+    }
+
+    /// Capabilities advertised by a HarmonyOS PC / `2in1` laptop (`docs/12` §2.1).
+    ///
+    /// Global mouse/key/touch injection (`OH_Input_Inject*`) is enabled iff `input_injection_granted`
+    /// (`ohos.permission.CONTROL_DEVICE` + user consent) is active.
+    pub fn for_harmonyos_desktop(
+        monitor_count: u8,
+        max_hz: u32,
+        input_injection_granted: bool,
+    ) -> Self {
+        Self {
+            node_kind: RemoteNodeKind::HarmonyOsDesktop,
+            media: MediaCapabilities {
+                codecs: vec![
+                    VideoFrameCodec::HevcAnnexB,
+                    VideoFrameCodec::H264AnnexB,
+                    VideoFrameCodec::ZlibRgb565,
+                    VideoFrameCodec::ZlibRgba,
+                ],
+                supports_yuv444: false,
+                supports_audio_capture: true,
+                max_refresh_rate: max_hz.clamp(30, 120),
+            },
+            input: InputCapabilities {
+                multitouch_slots: if input_injection_granted { 10 } else { 0 },
+                hid_keyboard: input_injection_granted,
+                gamepad: false,
+                relative_mouse: input_injection_granted,
+                cursor_shape_sync: input_injection_granted,
+            },
+            transfer: TransferCapabilities {
+                clipboard_sync: true,
+                chunked_file_transfer: true,
+            },
+            android: None,
+            desktop: Some(DesktopTargetCapabilities {
+                monitor_count: monitor_count.max(1),
+                supports_session_lock: false,
+                supports_uac_elevation: false,
+                is_virtual: false,
+                supports_virtual_display: false,
+            }),
+            terminal: None,
+            mcp: None,
         }
     }
 }
@@ -1483,5 +1579,22 @@ mod tests {
         };
         let files_json = serde_json::to_string(&files_msg).unwrap();
         assert!(files_json.contains("files_list"));
+
+        let hm_mobile = TargetCapabilities::for_harmonyos_mobile_assist(120);
+        assert_eq!(hm_mobile.node_kind, RemoteNodeKind::HarmonyOsMobile);
+        assert_eq!(hm_mobile.input.multitouch_slots, 0);
+        assert!(hm_mobile.android.is_none());
+        assert!(!hm_mobile.node_kind.supports_host_terminal());
+
+        let hm_pc_ungranted = TargetCapabilities::for_harmonyos_desktop(1, 120, false);
+        assert!(!hm_pc_ungranted.input.relative_mouse);
+        assert_eq!(hm_pc_ungranted.input.multitouch_slots, 0);
+
+        let hm_pc_granted = TargetCapabilities::for_harmonyos_desktop(2, 120, true);
+        assert_eq!(hm_pc_granted.node_kind, RemoteNodeKind::HarmonyOsDesktop);
+        assert!(hm_pc_granted.input.relative_mouse);
+        assert!(hm_pc_granted.input.hid_keyboard);
+        assert_eq!(hm_pc_granted.input.multitouch_slots, 10);
+        assert_eq!(hm_pc_granted.desktop.as_ref().unwrap().monitor_count, 2);
     }
 }
