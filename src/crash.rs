@@ -1,0 +1,1158 @@
+//! Privacy-first Crash Watchdog & Anonymous Crash Telemetry Contracts (`api.kukuvm.com`).
+//!
+//! Covers both `KuKuVM` (`kukuvm`) and `KuKu Remote` (`kuku-remote`):
+//! 1. **In-Process Hooks**: Rust `std::panic::set_hook`, POSIX `sigaction` (`SIGSEGV`/`SIGBUS`/
+//!    `SIGABRT`/`SIGILL`/`SIGFPE`), and Windows `SetUnhandledExceptionFilter` (`0xC0000005`, etc.),
+//!    plus sidecar (`qemu-system-aarch64` / WebView) crash capture.
+//! 2. **Out-of-Process Crash Watchdog (`--crash-watchdog <pid> <crash_dir>`)**: Monitors parent
+//!    process termination (`WaitForSingleObject` + `GetExitCodeProcess` on Windows, `kill(pid, 0)`
+//!    on Unix). If the parent exits without calling [`mark_clean_process_exit`], synthesizes a
+//!    scrubbed [`LocalCrashPendingReport`] and spawns `--crash-dialog <report_path>` immediately.
+//! 3. **Zero-PII Anonymous Upload (`POST https://api.kukuvm.com/v1/public/crash-reports`)**:
+//!    Automatically scrubs local usernames, home paths, IPv4s, emails, and tokens, and enforces
+//!    explicit opt-in (`consented_fields`) for optional `environment`, `breadcrumbs`, and `user_note`.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Dedicated anonymous crash telemetry ingest domain requested by operations spec.
+pub const DEFAULT_CRASH_REPORT_API_ORIGIN: &str = "https://api.kukuvm.com";
+pub const CRASH_REPORT_API_PATH: &str = "/v1/public/crash-reports";
+
+const MAX_BREADCRUMBS: usize = 20;
+const MAX_BACKTRACE_CHARS: usize = 8_000;
+const MAX_SUMMARY_CHARS: usize = 1_024;
+const MAX_USER_NOTE_CHARS: usize = 2_000;
+
+/// Optional host/runtime environment metadata.
+/// Collected locally ONLY so the user can preview what would be shared inside the Crash Dialog;
+/// stripped unless `"environment"` is explicitly present in `consented_fields`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CrashEnvironmentMetadata {
+    pub os_platform: String,
+    pub os_version: String,
+    pub cpu_arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_brand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_or_renderer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+}
+
+/// Locally staged crash report read by `--crash-dialog` (or next-launch recovery modal).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalCrashPendingReport {
+    pub report_id: String,
+    pub product: String,
+    pub app_version: String,
+    pub crash_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_or_code: Option<String>,
+    pub error_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrace_scrubbed: Option<String>,
+    pub uptime_secs: u64,
+    pub occurred_at_ms: u64,
+    #[serde(default)]
+    pub breadcrumbs_scrubbed: Vec<String>,
+    pub env_preview: CrashEnvironmentMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_file_path: Option<String>,
+}
+
+/// Anonymous crash payload uploaded to `POST https://api.kukuvm.com/v1/public/crash-reports`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnonymousCrashReportRequest {
+    pub product: String,
+    pub app_version: String,
+    pub crash_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_or_code: Option<String>,
+    pub error_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrace: Option<String>,
+    pub uptime_secs: u64,
+    pub occurred_at_ms: u64,
+    /// Explicit user-checked optional categories: `"environment"`, `"breadcrumbs"`, `"user_note"`.
+    #[serde(default)]
+    pub consented_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<CrashEnvironmentMetadata>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breadcrumbs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_note: Option<String>,
+}
+
+impl AnonymousCrashReportRequest {
+    /// Enforces privacy consent on both client and server by stripping any optional field not
+    /// explicitly opted into via `consented_fields`, and scrubbing all text fields of PII.
+    pub fn into_sanitized(mut self) -> Self {
+        let has = |key: &str| {
+            self.consented_fields
+                .iter()
+                .any(|f| f.trim().eq_ignore_ascii_case(key))
+        };
+        self.product = match self.product.trim().to_ascii_lowercase().as_str() {
+            "kukuvm" => "kukuvm".into(),
+            _ => "kuku-remote".into(),
+        };
+        self.app_version = truncate_chars(&scrub_crash_text(self.app_version.trim()), 64);
+        if self.app_version.is_empty() {
+            self.app_version = crate::KUKU_APP_DISPLAY_VERSION.to_owned();
+        }
+        self.crash_kind = truncate_chars(&scrub_crash_text(self.crash_kind.trim()), 64);
+        if self.crash_kind.is_empty() {
+            self.crash_kind = "abnormal_exit".into();
+        }
+        self.signal_or_code = self
+            .signal_or_code
+            .map(|s| truncate_chars(&scrub_crash_text(s.trim()), 120))
+            .filter(|s| !s.is_empty());
+        self.error_summary = truncate_chars(&scrub_crash_text(self.error_summary.trim()), MAX_SUMMARY_CHARS);
+        if self.error_summary.is_empty() {
+            self.error_summary = "Unexpected process termination".into();
+        }
+        self.location = self
+            .location
+            .map(|s| truncate_chars(&scrub_crash_text(s.trim()), 256))
+            .filter(|s| !s.is_empty());
+        self.backtrace = self
+            .backtrace
+            .map(|s| truncate_chars(&scrub_crash_text(s.trim()), MAX_BACKTRACE_CHARS))
+            .filter(|s| !s.is_empty());
+
+        if !has("environment") {
+            self.environment = None;
+        } else if let Some(ref mut env) = self.environment {
+            env.os_platform = truncate_chars(env.os_platform.trim(), 48);
+            env.os_version = truncate_chars(&scrub_crash_text(env.os_version.trim()), 96);
+            env.cpu_arch = truncate_chars(env.cpu_arch.trim(), 32);
+            env.cpu_brand = env
+                .cpu_brand
+                .take()
+                .map(|s| truncate_chars(&scrub_crash_text(s.trim()), 96))
+                .filter(|s| !s.is_empty());
+            env.gpu_or_renderer = env
+                .gpu_or_renderer
+                .take()
+                .map(|s| truncate_chars(&scrub_crash_text(s.trim()), 128))
+                .filter(|s| !s.is_empty());
+            env.locale = env
+                .locale
+                .take()
+                .map(|s| truncate_chars(s.trim(), 32))
+                .filter(|s| !s.is_empty());
+        }
+
+        if !has("breadcrumbs") {
+            self.breadcrumbs.clear();
+        } else {
+            self.breadcrumbs = self
+                .breadcrumbs
+                .into_iter()
+                .take(MAX_BREADCRUMBS)
+                .map(|b| truncate_chars(&scrub_crash_text(b.trim()), 240))
+                .filter(|b| !b.is_empty())
+                .collect();
+        }
+
+        if !has("user_note") {
+            self.user_note = None;
+        } else {
+            self.user_note = self
+                .user_note
+                .take()
+                .map(|s| truncate_chars(&scrub_crash_text(s.trim()), MAX_USER_NOTE_CHARS))
+                .filter(|s| !s.is_empty());
+        }
+
+        let mut normalized_consent = Vec::new();
+        if self.environment.is_some() {
+            normalized_consent.push("environment".to_owned());
+        }
+        if !self.breadcrumbs.is_empty() {
+            normalized_consent.push("breadcrumbs".to_owned());
+        }
+        if self.user_note.is_some() {
+            normalized_consent.push("user_note".to_owned());
+        }
+        self.consented_fields = normalized_consent;
+        self
+    }
+
+    pub fn fingerprint(&self) -> String {
+        compute_crash_fingerprint(
+            &self.product,
+            &self.crash_kind,
+            self.signal_or_code.as_deref(),
+            self.location.as_deref(),
+            &self.error_summary,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnonymousCrashReportResponse {
+    pub accepted: bool,
+    pub crash_id: String,
+    pub fingerprint: String,
+}
+
+pub fn compute_crash_fingerprint(
+    product: &str,
+    crash_kind: &str,
+    signal_or_code: Option<&str>,
+    location: Option<&str>,
+    error_summary: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(product.trim().as_bytes());
+    h.update(b"|");
+    h.update(crash_kind.trim().as_bytes());
+    h.update(b"|");
+    h.update(signal_or_code.unwrap_or("").trim().as_bytes());
+    h.update(b"|");
+    if let Some(loc) = location.filter(|s| !s.trim().is_empty()) {
+        h.update(loc.trim().as_bytes());
+    } else {
+        let head: String = error_summary.trim().chars().take(120).collect();
+        h.update(head.as_bytes());
+    }
+    let digest = h.finalize();
+    crate::hex_encode(&digest[..8])
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// Scrubs local filesystem usernames, emails, IPv4 literals, and bearer/session tokens from crash strings.
+pub fn scrub_crash_text(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = raw.to_owned();
+
+    // 1. Scrub OS user home paths (`/Users/<user>`, `/home/<user>`, `C:\Users\<user>`, `C:/Users/<user>`)
+    for prefix in ["/Users/", "/home/", "C:\\Users\\", "c:\\Users\\", "C:/Users/", "c:/Users/"] {
+        let sep = if prefix.contains('\\') { '\\' } else { '/' };
+        while let Some(idx) = out.find(prefix) {
+            let start_user = idx + prefix.len();
+            let rest = &out[start_user..];
+            let end_rel = rest
+                .find(|c: char| c == sep || c == '/' || c == '\\' || c.is_whitespace() || c == '"' || c == '\'' || c == ':')
+                .unwrap_or(rest.len());
+            if end_rel == 0 || rest.starts_with("<USER>") {
+                break;
+            }
+            let replacement = format!("{prefix}<USER>");
+            out.replace_range(idx..start_user + end_rel, &replacement);
+        }
+    }
+
+    // 2. Scrub Bearer tokens (`Bearer <tok>`)
+    for marker in ["Bearer ", "bearer "] {
+        while let Some(idx) = out.find(marker) {
+            let tok_start = idx + marker.len();
+            let rest = &out[tok_start..];
+            if rest.starts_with("<REDACTED>") {
+                break;
+            }
+            let tok_len = rest
+                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
+                .unwrap_or(rest.len());
+            if tok_len == 0 {
+                break;
+            }
+            out.replace_range(tok_start..tok_start + tok_len, "<REDACTED>");
+        }
+    }
+
+    // 3. Scrub token-by-token emails and IPv4 addresses while preserving line structure
+    let mut scrubbed = String::with_capacity(out.len());
+    for line in out.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        let mut first = true;
+        for word in body.split(' ') {
+            if !first {
+                scrubbed.push(' ');
+            }
+            first = false;
+            scrubbed.push_str(&scrub_single_token(word));
+        }
+        scrubbed.push_str(nl);
+    }
+    scrubbed
+}
+
+fn scrub_single_token(word: &str) -> String {
+    let trimmed = word.trim_matches(|c: char| {
+        matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';')
+    });
+    if trimmed.contains('@') {
+        let parts: Vec<&str> = trimmed.split('@').collect();
+        if parts.len() == 2
+            && !parts[0].is_empty()
+            && parts[1].contains('.')
+            && !parts[1].starts_with('.')
+        {
+            return word.replace(trimmed, "<EMAIL>");
+        }
+    }
+    // Check IPv4 `a.b.c.d` (with optional `:port`)
+    let host_part = trimmed.split(':').next().unwrap_or(trimmed);
+    let octs: Vec<&str> = host_part.split('.').collect();
+    if octs.len() == 4
+        && octs
+            .iter()
+            .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()) && o.parse::<u8>().is_ok())
+    {
+        // Keep `127.0.0.1` / `0.0.0.0`? Scrubbing private/public IPs except `127.0.0.1` keeps loopback context useful while hiding LAN/WAN IPs!
+        if host_part != "127.0.0.1" && host_part != "0.0.0.0" {
+            return word.replace(host_part, "<IPV4>");
+        }
+    }
+    word.to_owned()
+}
+
+// ======================= Runtime Crash Guardian & Watchdog =======================
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ActiveSessionMarker {
+    pid: u32,
+    product: String,
+    app_version: String,
+    started_at_ms: u64,
+    #[serde(default)]
+    breadcrumbs: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CapturedPanicRecord {
+    crash_kind: String,
+    signal_or_code: Option<String>,
+    error_summary: String,
+    location: Option<String>,
+    backtrace_scrubbed: Option<String>,
+    uptime_secs: u64,
+    occurred_at_ms: u64,
+}
+
+struct InProcessGuardState {
+    pid: u32,
+    product: String,
+    app_version: String,
+    crash_dir: PathBuf,
+    started_instant: Instant,
+    started_epoch_ms: u64,
+    breadcrumbs: Mutex<VecDeque<String>>,
+}
+
+static GUARD_STATE: OnceLock<InProcessGuardState> = OnceLock::new();
+
+#[cfg(unix)]
+static mut POSIX_SIGNAL_FILE_PATH: [u8; 512] = [0u8; 512];
+#[cfg(unix)]
+static mut POSIX_SIGNAL_PATH_LEN: usize = 0;
+
+#[cfg(target_os = "windows")]
+static mut WIN_SIGNAL_FILE_PATH_W: [u16; 520] = [0u16; 520];
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn random_report_id() -> String {
+    let t = now_ms();
+    let pid = std::process::id();
+    let mut h = Sha256::new();
+    h.update(t.to_le_bytes());
+    h.update(pid.to_le_bytes());
+    h.update(format!("{:?}", Instant::now()).as_bytes());
+    let d = h.finalize();
+    format!("cr_{}", crate::hex_encode(&d[..8]))
+}
+
+/// Collects local environment metadata ONLY for transparent user preview in the Crash Dialog.
+pub fn collect_local_environment_preview() -> CrashEnvironmentMetadata {
+    let os_platform = std::env::consts::OS.to_owned();
+    let cpu_arch = std::env::consts::ARCH.to_owned();
+    let locale = std::env::var("LANG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.split('.').next().unwrap_or(&s).to_owned());
+
+    #[cfg(target_os = "macos")]
+    let (os_version, cpu_brand, memory_gb) = {
+        let ver = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .map(|o| format!("macOS {}", String::from_utf8_lossy(&o.stdout).trim()))
+            .unwrap_or_else(|| "macOS".into());
+        let brand = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let mem = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
+            .map(|b| (b / (1024 * 1024 * 1024)) as u32);
+        (ver, brand, mem)
+    };
+
+    #[cfg(target_os = "windows")]
+    let (os_version, cpu_brand, memory_gb) = {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        let mem_gb = unsafe {
+            let mut ms: MemoryStatusEx = std::mem::zeroed();
+            ms.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+            if GlobalMemoryStatusEx(&mut ms) != 0 && ms.ull_total_phys > 0 {
+                Some(((ms.ull_total_phys + (512 * 1024 * 1024)) / (1024 * 1024 * 1024)) as u32)
+            } else {
+                None
+            }
+        };
+        let cpu = std::env::var("PROCESSOR_IDENTIFIER")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        ("Windows".to_owned(), cpu, mem_gb)
+    };
+
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let (os_version, cpu_brand, memory_gb) = {
+        let mem = fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<u64>().ok())
+            })
+            .map(|kb| ((kb + 524_288) / (1024 * 1024)) as u32);
+        (os_platform.clone(), None, mem)
+    };
+
+    CrashEnvironmentMetadata {
+        os_platform,
+        os_version,
+        cpu_arch,
+        cpu_brand,
+        memory_gb,
+        gpu_or_renderer: None,
+        locale,
+    }
+}
+
+/// Initializes in-process crash hooks (active session marker, Rust panic hook, and native OS
+/// `SIGSEGV`/`SIGABRT` or Win32 `SetUnhandledExceptionFilter` handler).
+pub fn init_in_process_crash_hooks(product: &str, app_version: &str, data_dir: &Path) -> PathBuf {
+    let crash_dir = data_dir.join("crash_guard");
+    let _ = fs::create_dir_all(&crash_dir);
+    let pid = std::process::id();
+    let started_epoch_ms = now_ms();
+
+    let marker = ActiveSessionMarker {
+        pid,
+        product: product.to_owned(),
+        app_version: app_version.to_owned(),
+        started_at_ms: started_epoch_ms,
+        breadcrumbs: Vec::new(),
+    };
+    let active_file = crash_dir.join(format!("active_{pid}.json"));
+    if let Ok(json) = serde_json::to_vec(&marker) {
+        let _ = fs::write(&active_file, json);
+    }
+
+    let _ = GUARD_STATE.set(InProcessGuardState {
+        pid,
+        product: product.to_owned(),
+        app_version: app_version.to_owned(),
+        crash_dir: crash_dir.clone(),
+        started_instant: Instant::now(),
+        started_epoch_ms,
+        breadcrumbs: Mutex::new(VecDeque::with_capacity(MAX_BREADCRUMBS)),
+    });
+
+    // 1. Install Rust Panic Hook (preserves previous hook)
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        if let Some(st) = GUARD_STATE.get() {
+            let msg = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Rust thread panicked".to_owned()
+            };
+            let loc = panic_info
+                .location()
+                .map(|l| scrub_crash_text(&format!("{}:{}:{}", l.file(), l.line(), l.column())));
+            let bt = std::backtrace::Backtrace::force_capture().to_string();
+            let rec = CapturedPanicRecord {
+                crash_kind: "rust_panic".into(),
+                signal_or_code: Some("panic!".into()),
+                error_summary: truncate_chars(&scrub_crash_text(&msg), MAX_SUMMARY_CHARS),
+                location: loc,
+                backtrace_scrubbed: Some(truncate_chars(&scrub_crash_text(&bt), MAX_BACKTRACE_CHARS)),
+                uptime_secs: st.started_instant.elapsed().as_secs(),
+                occurred_at_ms: now_ms(),
+            };
+            let panic_path = st.crash_dir.join(format!("crash_{}.json", st.pid));
+            if let Ok(bytes) = serde_json::to_vec(&rec) {
+                let _ = fs::write(&panic_path, bytes);
+            }
+        }
+        prev_hook(panic_info);
+    }));
+
+    // 2. Install async-signal-safe POSIX fatal signal handler (`SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGILL`, `SIGFPE`)
+    #[cfg(all(unix, not(target_os = "android"), not(target_os = "ios")))]
+    unsafe {
+        let sig_path = crash_dir.join(format!("signal_{pid}.txt"));
+        let path_bytes = sig_path.to_string_lossy();
+        let bytes = path_bytes.as_bytes();
+        if bytes.len() + 1 < 512 {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                std::ptr::addr_of_mut!(POSIX_SIGNAL_FILE_PATH).cast::<u8>(),
+                bytes.len(),
+            );
+            *std::ptr::addr_of_mut!(POSIX_SIGNAL_FILE_PATH)
+                .cast::<u8>()
+                .add(bytes.len()) = 0;
+            POSIX_SIGNAL_PATH_LEN = bytes.len();
+            install_posix_crash_handlers();
+        }
+    }
+
+    // 3. Install Windows `SetUnhandledExceptionFilter` (`0xC0000005` Access Violation, etc.)
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::ffi::OsStrExt;
+        let sig_path = crash_dir.join(format!("signal_{pid}.txt"));
+        let wide: Vec<u16> = sig_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        if wide.len() < 520 {
+            std::ptr::copy_nonoverlapping(
+                wide.as_ptr(),
+                std::ptr::addr_of_mut!(WIN_SIGNAL_FILE_PATH_W).cast::<u16>(),
+                wide.len(),
+            );
+            install_windows_seh_filter();
+        }
+    }
+
+    crash_dir
+}
+
+/// Appends an anonymized stage breadcrumb (e.g. `"connect_host:macos"`, `"vm_boot:api34"`).
+pub fn record_crash_breadcrumb(step: &str) {
+    let Some(st) = GUARD_STATE.get() else {
+        return;
+    };
+    let clean = truncate_chars(&scrub_crash_text(step.trim()), 200);
+    if clean.is_empty() {
+        return;
+    }
+    let elapsed_s = st.started_instant.elapsed().as_secs();
+    let entry = format!("[+{elapsed_s}s] {clean}");
+    let snapshot: Vec<String> = if let Ok(mut q) = st.breadcrumbs.lock() {
+        if q.len() >= MAX_BREADCRUMBS {
+            q.pop_front();
+        }
+        q.push_back(entry);
+        q.iter().cloned().collect()
+    } else {
+        return;
+    };
+    let marker = ActiveSessionMarker {
+        pid: st.pid,
+        product: st.product.clone(),
+        app_version: st.app_version.clone(),
+        started_at_ms: st.started_epoch_ms,
+        breadcrumbs: snapshot,
+    };
+    let active_file = st.crash_dir.join(format!("active_{}.json", st.pid));
+    if let Ok(bytes) = serde_json::to_vec(&marker) {
+        let _ = fs::write(&active_file, bytes);
+    }
+}
+
+/// Marks the current GUI process as cleanly exiting so the out-of-process watchdog exits silently.
+pub fn mark_clean_process_exit(data_dir: &Path) {
+    let pid = std::process::id();
+    let crash_dir = data_dir.join("crash_guard");
+    let _ = fs::remove_file(crash_dir.join(format!("active_{pid}.json")));
+    let _ = fs::remove_file(crash_dir.join(format!("crash_{pid}.json")));
+    let _ = fs::remove_file(crash_dir.join(format!("signal_{pid}.txt")));
+}
+
+/// Writes a pending crash report directly (e.g. when a `qemu-system-aarch64` VM sidecar or
+/// WebView renderer crashes while the host supervisor stays alive).
+pub fn record_component_crash(
+    data_dir: &Path,
+    product: &str,
+    app_version: &str,
+    crash_kind: &str,
+    signal_or_code: Option<&str>,
+    error_summary: &str,
+    backtrace: Option<&str>,
+) -> Option<LocalCrashPendingReport> {
+    let crash_dir = data_dir.join("crash_guard");
+    let _ = fs::create_dir_all(&crash_dir);
+    let report_id = random_report_id();
+    let pending_path = crash_dir.join(format!("pending_{report_id}.json"));
+    let breadcrumbs = GUARD_STATE
+        .get()
+        .and_then(|st| st.breadcrumbs.lock().ok().map(|q| q.iter().cloned().collect()))
+        .unwrap_or_default();
+    let uptime_secs = GUARD_STATE
+        .get()
+        .map(|st| st.started_instant.elapsed().as_secs())
+        .unwrap_or(0);
+    let report = LocalCrashPendingReport {
+        report_id,
+        product: product.to_owned(),
+        app_version: app_version.to_owned(),
+        crash_kind: scrub_crash_text(crash_kind),
+        signal_or_code: signal_or_code.map(scrub_crash_text),
+        error_summary: truncate_chars(&scrub_crash_text(error_summary), MAX_SUMMARY_CHARS),
+        location: None,
+        backtrace_scrubbed: backtrace.map(|b| truncate_chars(&scrub_crash_text(b), MAX_BACKTRACE_CHARS)),
+        uptime_secs,
+        occurred_at_ms: now_ms(),
+        breadcrumbs_scrubbed: breadcrumbs,
+        env_preview: collect_local_environment_preview(),
+        pending_file_path: Some(pending_path.to_string_lossy().into_owned()),
+    };
+    if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
+        let _ = fs::write(&pending_path, bytes);
+        return Some(report);
+    }
+    None
+}
+
+/// Spawns the detached lightweight `--crash-watchdog <pid> <crash_dir>` child monitor process.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn spawn_detached_crash_watchdog(crash_dir: &Path) {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let pid_str = std::process::id().to_string();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--crash-watchdog")
+        .arg(&pid_str)
+        .arg(crash_dir.as_os_str())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+    let _ = cmd.spawn();
+}
+
+/// Entrypoint for `--crash-watchdog <parent_pid> <crash_dir>`: blocks until `<parent_pid>` exits,
+/// checks if the exit was clean, and if not, writes `pending_<id>.json` and spawns `--crash-dialog`.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
+    if parent_pid == 0 {
+        return;
+    }
+    let exit_code = wait_for_parent_process(parent_pid);
+    // Give any in-flight flush 60ms to finish closing descriptors
+    std::thread::sleep(Duration::from_millis(60));
+
+    let active_path = crash_dir.join(format!("active_{parent_pid}.json"));
+    let panic_path = crash_dir.join(format!("crash_{parent_pid}.json"));
+    let sig_path = crash_dir.join(format!("signal_{parent_pid}.txt"));
+
+    let active_marker: Option<ActiveSessionMarker> = fs::read(&active_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let panic_rec: Option<CapturedPanicRecord> = fs::read(&panic_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let sig_raw: Option<String> = fs::read_to_string(&sig_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let _ = fs::remove_file(&active_path);
+    let _ = fs::remove_file(&panic_path);
+    let _ = fs::remove_file(&sig_path);
+
+    // Clean shutdown: `mark_clean_process_exit` removed `active_<pid>.json`, and no panic/signal occurred!
+    let is_fatal_exit_code = exit_code.is_some_and(|code| code != 0 && code != 1);
+    if active_marker.is_none() && panic_rec.is_none() && sig_raw.is_none() && !is_fatal_exit_code {
+        return;
+    }
+
+    // Even if `active_marker` remained (e.g. user clicked standard OS Close button without panic/signal
+    // and process returned exit code 0 on Windows/Unix), treat exit_code == Some(0) with no panic/sig as clean!
+    if panic_rec.is_none() && sig_raw.is_none() && exit_code == Some(0) {
+        return;
+    }
+
+    let now = now_ms();
+    let (product, app_version, started_ms, breadcrumbs) = match active_marker {
+        Some(m) => (m.product, m.app_version, m.started_at_ms, m.breadcrumbs),
+        None => (
+            "kuku-remote".to_owned(),
+            crate::KUKU_APP_DISPLAY_VERSION.to_owned(),
+            now,
+            Vec::new(),
+        ),
+    };
+    let uptime_secs = now.saturating_sub(started_ms) / 1000;
+
+    let (crash_kind, signal_or_code, error_summary, location, backtrace_scrubbed) =
+        if let Some(p) = panic_rec {
+            (
+                p.crash_kind,
+                p.signal_or_code,
+                p.error_summary,
+                p.location,
+                p.backtrace_scrubbed,
+            )
+        } else if let Some(sig) = sig_raw {
+            let is_win = cfg!(target_os = "windows");
+            (
+                if is_win { "win32_seh".into() } else { "native_signal".into() },
+                Some(sig.clone()),
+                format!("Native fatal exception/signal caught by Crash Guardian ({sig})"),
+                None,
+                None,
+            )
+        } else if let Some(code) = exit_code {
+            let hex_u32 = code as u32;
+            let code_desc = describe_abnormal_exit_code(hex_u32);
+            (
+                "abnormal_exit".into(),
+                Some(code_desc.clone()),
+                format!("Process terminated unexpectedly ({code_desc})"),
+                None,
+                None,
+            )
+        } else {
+            (
+                "abnormal_exit".into(),
+                Some("unexpected_termination".into()),
+                "Application exited abnormally without clean shutdown".into(),
+                None,
+                None,
+            )
+        };
+
+    let report_id = random_report_id();
+    let pending_path = crash_dir.join(format!("pending_{report_id}.json"));
+    let pending = LocalCrashPendingReport {
+        report_id,
+        product,
+        app_version,
+        crash_kind,
+        signal_or_code,
+        error_summary,
+        location,
+        backtrace_scrubbed,
+        uptime_secs,
+        occurred_at_ms: now,
+        breadcrumbs_scrubbed: breadcrumbs,
+        env_preview: collect_local_environment_preview(),
+        pending_file_path: Some(pending_path.to_string_lossy().into_owned()),
+    };
+
+    if let Ok(bytes) = serde_json::to_vec_pretty(&pending) {
+        if fs::write(&pending_path, bytes).is_ok() {
+            if let Ok(exe) = std::env::current_exe() {
+                let mut dlg = std::process::Command::new(exe);
+                dlg.arg("--crash-dialog")
+                    .arg(pending_path.as_os_str())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                let _ = dlg.spawn();
+            }
+        }
+    }
+}
+
+fn describe_abnormal_exit_code(code: u32) -> String {
+    match code {
+        0xC000_0005 => "0xC0000005 (STATUS_ACCESS_VIOLATION)".into(),
+        0xC000_00FD => "0xC00000FD (STATUS_STACK_OVERFLOW)".into(),
+        0xC000_0374 => "0xC0000374 (STATUS_HEAP_CORRUPTION)".into(),
+        0xC000_0409 => "0xC0000409 (STATUS_STACK_BUFFER_OVERRUN)".into(),
+        0xC000_001D => "0xC000001D (STATUS_ILLEGAL_INSTRUCTION)".into(),
+        0xE000_0008 => "0xE0000008 (OUT_OF_MEMORY)".into(),
+        other if other >= 0x8000_0000 => format!("0x{other:08X}"),
+        other => format!("exit_code={}", other as i32),
+    }
+}
+
+/// Loads a specific pending crash file (passed via `--crash-dialog <path>`) or scans `<data_dir>/crash_guard/`
+/// for any unsubmitted `pending_*.json` report (plus stale `crash_*.json` on mobile).
+pub fn load_pending_crash_report(
+    explicit_file: Option<&Path>,
+    data_dir: &Path,
+) -> Option<LocalCrashPendingReport> {
+    if let Some(p) = explicit_file {
+        if let Ok(bytes) = fs::read(p) {
+            if let Ok(mut rep) = serde_json::from_slice::<LocalCrashPendingReport>(&bytes) {
+                rep.pending_file_path = Some(p.to_string_lossy().into_owned());
+                return Some(rep);
+            }
+        }
+    }
+    let crash_dir = data_dir.join("crash_guard");
+    let entries = fs::read_dir(&crash_dir).ok()?;
+    let mut newest: Option<(u64, PathBuf, LocalCrashPendingReport)> = None;
+    let cur_pid = std::process::id();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with("pending_") && fname.ends_with(".json") {
+            if let Ok(bytes) = fs::read(&path) {
+                if let Ok(mut rep) = serde_json::from_slice::<LocalCrashPendingReport>(&bytes) {
+                    rep.pending_file_path = Some(path.to_string_lossy().into_owned());
+                    if newest
+                        .as_ref()
+                        .is_none_or(|(ts, _, _)| rep.occurred_at_ms >= *ts)
+                    {
+                        newest = Some((rep.occurred_at_ms, path, rep));
+                    }
+                }
+            }
+        } else if fname.starts_with("crash_") && fname.ends_with(".json") {
+            // Mobile / unmonitored leftover panic file from a dead PID
+            let pid_part = fname
+                .trim_start_matches("crash_")
+                .trim_end_matches(".json")
+                .parse::<u32>()
+                .unwrap_or(0);
+            if pid_part != 0 && pid_part != cur_pid {
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Ok(p) = serde_json::from_slice::<CapturedPanicRecord>(&bytes) {
+                        let _ = fs::remove_file(&path);
+                        let _ = fs::remove_file(crash_dir.join(format!("active_{pid_part}.json")));
+                        let rep_id = random_report_id();
+                        let pending_path = crash_dir.join(format!("pending_{rep_id}.json"));
+                        let rep = LocalCrashPendingReport {
+                            report_id: rep_id,
+                            product: "kuku-remote".into(),
+                            app_version: crate::KUKU_APP_DISPLAY_VERSION.to_owned(),
+                            crash_kind: p.crash_kind,
+                            signal_or_code: p.signal_or_code,
+                            error_summary: p.error_summary,
+                            location: p.location,
+                            backtrace_scrubbed: p.backtrace_scrubbed,
+                            uptime_secs: p.uptime_secs,
+                            occurred_at_ms: p.occurred_at_ms,
+                            breadcrumbs_scrubbed: Vec::new(),
+                            env_preview: collect_local_environment_preview(),
+                            pending_file_path: Some(pending_path.to_string_lossy().into_owned()),
+                        };
+                        if let Ok(out) = serde_json::to_vec_pretty(&rep) {
+                            let _ = fs::write(&pending_path, out);
+                        }
+                        return Some(rep);
+                    }
+                }
+            }
+        }
+    }
+    newest.map(|(_, _, r)| r)
+}
+
+/// Deletes a pending crash report file after user submits or dismisses it.
+pub fn remove_pending_crash_report(report_id: &str, data_dir: &Path, explicit_path: Option<&Path>) {
+    if let Some(p) = explicit_path {
+        let _ = fs::remove_file(p);
+    }
+    let clean_id: String = report_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if !clean_id.is_empty() {
+        let p = data_dir
+            .join("crash_guard")
+            .join(format!("pending_{clean_id}.json"));
+        let _ = fs::remove_file(p);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "android"), not(target_os = "ios")))]
+unsafe fn install_posix_crash_handlers() {
+    extern "C" fn posix_crash_handler(sig: libc::c_int) {
+        unsafe {
+            let desc: &[u8] = match sig {
+                libc::SIGSEGV => b"SIGSEGV (11)\n",
+                libc::SIGBUS => b"SIGBUS (10)\n",
+                libc::SIGABRT => b"SIGABRT (6)\n",
+                libc::SIGILL => b"SIGILL (4)\n",
+                libc::SIGFPE => b"SIGFPE (8)\n",
+                _ => b"FATAL_SIGNAL\n",
+            };
+            if POSIX_SIGNAL_PATH_LEN > 0 {
+                let fd = libc::open(
+                    std::ptr::addr_of!(POSIX_SIGNAL_FILE_PATH).cast::<libc::c_char>(),
+                    libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                    0o600,
+                );
+                if fd >= 0 {
+                    let _ = libc::write(fd, desc.as_ptr().cast::<libc::c_void>(), desc.len());
+                    let _ = libc::close(fd);
+                }
+            }
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+    }
+
+    for &sig in &[
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGABRT,
+        libc::SIGILL,
+        libc::SIGFPE,
+    ] {
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = posix_crash_handler as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            sa.sa_flags = libc::SA_RESETHAND;
+            let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
+fn wait_for_parent_process(parent_pid: u32) -> Option<i32> {
+    let pid = parent_pid as libc::pid_t;
+    loop {
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if err == libc::ESRCH {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn install_windows_seh_filter() {
+    #[repr(C)]
+    struct ExceptionRecord {
+        exception_code: u32,
+        exception_flags: u32,
+        exception_record: *mut ExceptionRecord,
+        exception_address: *mut core::ffi::c_void,
+        number_parameters: u32,
+        exception_information: [usize; 15],
+    }
+    #[repr(C)]
+    struct ExceptionPointers {
+        exception_record: *mut ExceptionRecord,
+        context_record: *mut core::ffi::c_void,
+    }
+    type TopLevelFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetUnhandledExceptionFilter(filter: Option<TopLevelFilter>) -> Option<TopLevelFilter>;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *const core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: isize,
+        ) -> isize;
+        fn WriteFile(
+            h_file: isize,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    unsafe extern "system" fn seh_crash_filter(info: *const ExceptionPointers) -> i32 {
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const CREATE_ALWAYS: u32 = 2;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+        const INVALID_HANDLE_VALUE: isize = -1;
+        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+
+        unsafe {
+            let code = if !info.is_null() && !(*info).exception_record.is_null() {
+                (*(*info).exception_record).exception_code
+            } else {
+                0xFFFF_FFFF
+            };
+            // Format `0xXXXXXXXX` on stack without heap allocation
+            let mut buf = [0u8; 12];
+            buf[0] = b'0';
+            buf[1] = b'x';
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            for i in 0..8 {
+                let nib = ((code >> (28 - i * 4)) & 0xF) as usize;
+                buf[2 + i] = HEX[nib];
+            }
+            buf[10] = b'\r';
+            buf[11] = b'\n';
+
+            let path_ptr = std::ptr::addr_of!(WIN_SIGNAL_FILE_PATH_W).cast::<u16>();
+            if *path_ptr != 0 {
+                let h = CreateFileW(
+                    path_ptr,
+                    GENERIC_WRITE,
+                    0,
+                    core::ptr::null(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    0,
+                );
+                if h != INVALID_HANDLE_VALUE && h != 0 {
+                    let mut written = 0u32;
+                    let _ = WriteFile(h, buf.as_ptr(), buf.len() as u32, &mut written, core::ptr::null_mut());
+                    let _ = CloseHandle(h);
+                }
+            }
+            EXCEPTION_CONTINUE_SEARCH
+        }
+    }
+
+    unsafe {
+        let _ = SetUnhandledExceptionFilter(Some(seh_crash_filter));
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn wait_for_parent_process(parent_pid: u32) -> Option<i32> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, parent_pid);
+        if h == 0 {
+            return None;
+        }
+        let _ = WaitForSingleObject(h, INFINITE);
+        let mut exit_code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut exit_code);
+        let _ = CloseHandle(h);
+        if ok != 0 {
+            Some(exit_code as i32)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubs_user_paths_emails_ips_and_strips_unconsented_fields() {
+        let dirty = "panicked at C:\\Users\\Alice\\AppData\\Local\\kuku.rs:42 connecting to 192.168.31.88:17582 for alice@example.com with Bearer eyJhbGciOi";
+        let clean = scrub_crash_text(dirty);
+        assert!(!clean.contains("Alice"), "clean={clean}");
+        assert!(clean.contains("C:\\Users\\<USER>"), "clean={clean}");
+        assert!(!clean.contains("192.168.31.88"), "clean={clean}");
+        assert!(clean.contains("<IPV4>"), "clean={clean}");
+        assert!(!clean.contains("alice@example.com"), "clean={clean}");
+        assert!(clean.contains("<EMAIL>"), "clean={clean}");
+        assert!(!clean.contains("eyJhbGciOi"), "clean={clean}");
+
+        let req = AnonymousCrashReportRequest {
+            product: "kukuvm".into(),
+            app_version: "0.1.8.0022".into(),
+            crash_kind: "win32_seh".into(),
+            signal_or_code: Some("0xC0000005".into()),
+            error_summary: dirty.into(),
+            location: Some("/Users/alice/project/src/main.rs:10:5".into()),
+            backtrace: None,
+            uptime_secs: 3,
+            occurred_at_ms: 1700000000000,
+            consented_fields: vec![], // User opted out of ALL optional fields!
+            environment: Some(CrashEnvironmentMetadata {
+                os_platform: "windows".into(),
+                os_version: "Windows 11".into(),
+                cpu_arch: "x86_64".into(),
+                cpu_brand: Some("Intel".into()),
+                memory_gb: Some(32),
+                gpu_or_renderer: None,
+                locale: Some("zh-CN".into()),
+            }),
+            breadcrumbs: vec!["step 1".into()],
+            user_note: Some("secret note".into()),
+        }
+        .into_sanitized();
+
+        assert!(req.environment.is_none(), "environment must be stripped when not consented");
+        assert!(req.breadcrumbs.is_empty(), "breadcrumbs must be stripped when not consented");
+        assert!(req.user_note.is_none(), "user_note must be stripped when not consented");
+        assert!(req.location.as_deref().unwrap().contains("/Users/<USER>"));
+    }
+}
