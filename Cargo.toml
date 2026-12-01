@@ -10,12 +10,14 @@ homepage = "https://remote.kukuvm.com"
 description = "KuKu Remote Protocol (KRP v1): dynamic EntitlementPolicy, target capabilities, wire codecs, and URI launch contracts"
 
 [dependencies]
+chrono = { version = "0.4", features = ["serde"] }
 ed25519-dalek = "2.2"
 kuku-core = { git = "https://github.com/kukuvm/kuku-core.git", branch = "main" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 thiserror = "2.0"
+tracing = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

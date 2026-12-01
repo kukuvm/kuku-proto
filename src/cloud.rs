@@ -806,8 +806,11 @@ pub struct CloudFeedbackSubmitRequest {
     pub contact_email: Option<String>,
     #[serde(default)]
     pub screenshots: Vec<FeedbackScreenshotUpload>,
+    /// Optional scrubbed diagnostic log excerpt attached when `"diagnostic_log"` is in `consented_fields`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_log: Option<String>,
     /// Explicit list of optional metadata keys the user consented to share:
-    /// `"app_version"`, `"system_info"`, `"contact_email"`, `"screenshots"`.
+    /// `"app_version"`, `"system_info"`, `"contact_email"`, `"screenshots"`, `"diagnostic_log"`.
     #[serde(default)]
     pub consented_fields: Vec<String>,
 }
