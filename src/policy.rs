@@ -4,9 +4,101 @@
 //! unlocking full high-FPS streaming, multi-host binding, and unlimited desktop app shortcuts at zero charge.
 //! Future commercialization narrows only the server-issued `free` policy parameters without breaking wire compatibility.
 
+use std::sync::RwLock;
+
 use serde::{Deserialize, Serialize};
 
-pub const KUKU_APP_DISPLAY_VERSION: &str = "0.1.8.0034";
+/// 3-segment baseline SemVer (`X.Y.Z`).
+///
+/// Updated ONLY when major/minor/patch changes (`0.1.8` -> `0.1.9`), NEVER on routine 4th-segment
+/// `--build` increments (`0.1.8.0035` -> `0.1.8.0036`), keeping `kuku-proto` and all downstream
+/// library crates 100% cached across daily releases.
+pub const KUKU_APP_BASE_SEMVER: &str = "0.1.8";
+
+/// Compile-time fallback version string for pure library unit tests when no leaf binary has
+/// registered its 4-segment `VERSION` yet. Runtime code should read [`app_display_version`] or
+/// [`native_build_version`].
+pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
+
+/// Monotonically incremented ONLY when Tauri `@tauri-apps/api` `invoke(...)` command names or
+/// payload schemas break backward compatibility. Used by `UI OTA` to prevent an older native shell
+/// from loading a hot UI bundle that calls not-yet-compiled Rust commands.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 1;
+
+#[derive(Default)]
+struct RuntimeVersionRegistry {
+    native_build_version: Option<String>,
+    ota_ui_version: Option<String>,
+}
+
+static RUNTIME_VERSIONS: RwLock<RuntimeVersionRegistry> = RwLock::new(RuntimeVersionRegistry {
+    native_build_version: None,
+    ota_ui_version: None,
+});
+
+/// Registers the leaf binary's exact 4-segment build version (`X.Y.Z.BBBB`, injected by the leaf
+/// crate's `build.rs` from `VERSION`) at process startup.
+pub fn register_native_build_version(version: &str) {
+    let clean = version.trim().trim_start_matches(['v', 'V']).trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = RUNTIME_VERSIONS.write() {
+        guard.native_build_version = Some(clean.to_owned());
+    }
+}
+
+/// Returns the compiled native binary's 4-segment version (`X.Y.Z.BBBB`), falling back to
+/// [`KUKU_APP_BASE_SEMVER`] in pure library unit tests.
+pub fn native_build_version() -> String {
+    if let Ok(guard) = RUNTIME_VERSIONS.read()
+        && let Some(ref v) = guard.native_build_version
+    {
+        return v.clone();
+    }
+    KUKU_APP_BASE_SEMVER.to_owned()
+}
+
+/// Records or clears the currently active Ed25519-verified `UI OTA` bundle version (`X.Y.Z.BBBB`).
+pub fn set_active_ota_ui_version(version: Option<String>) {
+    if let Ok(mut guard) = RUNTIME_VERSIONS.write() {
+        guard.ota_ui_version = version
+            .map(|v| v.trim().trim_start_matches(['v', 'V']).trim().to_owned())
+            .filter(|v| !v.is_empty());
+    }
+}
+
+/// Returns the active verified `UI OTA` bundle version if one is mounted and newer than the native binary.
+pub fn active_ota_ui_version() -> Option<String> {
+    let guard = RUNTIME_VERSIONS.read().ok()?;
+    let ota = guard.ota_ui_version.as_ref()?;
+    let native = guard
+        .native_build_version
+        .as_deref()
+        .unwrap_or(KUKU_APP_BASE_SEMVER);
+    if crate::is_newer_semver(ota, native) {
+        Some(ota.clone())
+    } else {
+        None
+    }
+}
+
+/// Returns the effective user-facing version (`max(native_build_version, active_ota_ui_version)`).
+pub fn app_display_version() -> String {
+    if let Ok(guard) = RUNTIME_VERSIONS.read() {
+        let native = guard
+            .native_build_version
+            .as_deref()
+            .unwrap_or(KUKU_APP_BASE_SEMVER);
+        if let Some(ref ota) = guard.ota_ui_version
+            && crate::is_newer_semver(ota, native)
+        {
+            return ota.clone();
+        }
+        return native.to_owned();
+    }
+    KUKU_APP_BASE_SEMVER.to_owned()
+}
 
 fn default_true() -> bool {
     true
@@ -40,9 +132,10 @@ impl Default for EntitlementPolicy {
 impl EntitlementPolicy {
     /// Default full-featured policy (`docs/08` §8.1).
     pub fn pioneer_free() -> Self {
+        let disp = app_display_version();
         Self {
             plan_id: "pioneer_free".to_owned(),
-            badge_label: format!("v{KUKU_APP_DISPLAY_VERSION}"),
+            badge_label: format!("v{disp}"),
             max_bound_nodes: 20,
             max_concurrent_streams: 8,
             max_lan_fps: 144,
