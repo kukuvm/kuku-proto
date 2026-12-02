@@ -12,6 +12,9 @@ use crate::{AndroidApkFlavor, EntitlementPolicy, RemoteNodeKind, RemoteTargetSum
 
 pub const CLOUD_DEFAULT_HTTP_PORT: u16 = 17680;
 pub const DEFAULT_OFFICIAL_CLOUD_URL: &str = "https://api.kukuvm.com";
+/// Pinned Ed25519 verifying key for official `KuKu Cloud` OTA release artifacts (`UI OTA` & Desktop `Core OTA`).
+pub const OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX: &str =
+    "b6206b7c1bc8c603207defdf8300693fc92f3c8d541d8b30e7f1e2c98bff8141";
 pub const RELAY_DEFAULT_NODE_PORT: u16 = 17690;
 pub const CLOUD_LEASE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const MIN_SELF_HOSTED_ACCESS_KEY_LEN: usize = 8;
@@ -61,6 +64,183 @@ pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
         (Some(cand), Some(cur)) => cand > cur,
         _ => false,
     }
+}
+
+/// Returns `true` iff `a` and `b` share the exact same 3-segment `(major, minor, patch)` baseline
+/// (e.g. `"0.1.8.0035"` and `"0.1.8.0036"` -> `true`, whereas `"0.1.8.0035"` and `"0.1.9.0001"` -> `false`).
+pub fn is_same_major_minor_patch(a: &str, b: &str) -> bool {
+    match (parse_semver_triple(a), parse_semver_triple(b)) {
+        (Some(ta), Some(tb)) => ta == tb,
+        _ => false,
+    }
+}
+
+fn default_ota_enabled() -> bool {
+    true
+}
+
+/// Split hot-update package kind for `kuku-remote` (`UI OTA` vs `Core OTA`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtaArtifactKind {
+    /// Platform-agnostic React/TS/CSS/i18n static bundle (`ui-bundle-X.Y.Z.BBBB.tar.gz`).
+    /// Enabled on Desktop (`win-x64`, `darwin-arm64`, `linux-x64`) and Website Android (`full`, `agent`);
+    /// strictly disabled on Store Android (`controller`) and iOS (`ios` uses merged `.ipa`).
+    UiBundle,
+    /// Compressed native core engine patch (`win-x64`, `darwin-arm64`, `linux-x64`, `linux-arm64`, `darwin-agent-arm64`).
+    /// Applied silently in-place after Ed25519 + SHA-256 verification without launching an OS installer wizard.
+    CorePatch,
+}
+
+/// Ed25519-signed split hot-update package descriptor issued by `KuKu Cloud`.
+///
+/// Security & compatibility invariants:
+/// - Signed under `OFFICIAL_AUTHORITY_PUBKEY_HEX` across every version, ABI, URL, hash, size, and TTL field.
+/// - `UiBundle` updates ONLY apply within the same `X.Y.Z` baseline (`0.1.8.00xx` minor builds) AND
+///   when `required_ipc_abi == client_ipc_abi`. Crossing `X.Y.Z` (`0.1.9.xxxx` major/patch release)
+///   or bumping `required_ipc_abi` requires upgrading native `CorePatch` or the full baseline installer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedClientOtaArtifact {
+    pub id: String,
+    pub product: String,
+    pub kind: OtaArtifactKind,
+    pub platform: String,
+    pub channel: String,
+    pub version: String,
+    pub baseline_semver: String,
+    pub required_ipc_abi: u32,
+    #[serde(default)]
+    pub min_native_version: String,
+    pub download_url: String,
+    pub sha256_hex: String,
+    pub file_size_bytes: u64,
+    #[serde(default = "default_ota_enabled")]
+    pub enabled: bool,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub signature_hex: String,
+}
+
+impl SignedClientOtaArtifact {
+    pub fn canonical_payload(&self) -> String {
+        let kind_str = match self.kind {
+            OtaArtifactKind::UiBundle => "ui_bundle",
+            OtaArtifactKind::CorePatch => "core_patch",
+        };
+        format!(
+            "kuku-client-ota-v1:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            self.product.trim().to_ascii_lowercase(),
+            kind_str,
+            self.platform.trim().to_ascii_lowercase(),
+            self.channel.trim().to_ascii_lowercase(),
+            self.version.trim(),
+            self.baseline_semver.trim(),
+            self.required_ipc_abi,
+            self.min_native_version.trim(),
+            self.download_url.trim(),
+            self.sha256_hex.trim().to_ascii_lowercase(),
+            self.file_size_bytes,
+            self.issued_at_ms,
+            self.expires_at_ms,
+        )
+    }
+
+    pub fn sign_with_secret_hex(&mut self, authority_secret_hex: &str) -> Result<(), String> {
+        let seed = hex_decode_32(authority_secret_hex)?;
+        let signing = SigningKey::from_bytes(&seed);
+        let sig = signing.sign(self.canonical_payload().as_bytes());
+        self.signature_hex = hex_encode(&sig.to_bytes());
+        Ok(())
+    }
+
+    pub fn verify_with_authority_pubkey(
+        &self,
+        authority_pubkey_hex: &str,
+        now_ms: u64,
+        allow_loopback: bool,
+    ) -> Result<(), String> {
+        if !self.enabled {
+            return Err("OTA artifact is disabled".into());
+        }
+        if now_ms.saturating_add(300_000) < self.issued_at_ms || now_ms >= self.expires_at_ms {
+            return Err("OTA artifact manifest expired or not yet valid".into());
+        }
+        let clean_url = self.download_url.trim();
+        let url_ok = clean_url.starts_with("https://")
+            || (allow_loopback
+                && (clean_url.starts_with("http://127.0.0.1")
+                    || clean_url.starts_with("http://localhost")));
+        if !url_ok {
+            return Err("OTA artifact download_url must use HTTPS".into());
+        }
+        let max_bytes: u64 = match self.kind {
+            OtaArtifactKind::UiBundle => 24 * 1024 * 1024,
+            OtaArtifactKind::CorePatch => 128 * 1024 * 1024,
+        };
+        if self.file_size_bytes < 128 || self.file_size_bytes > max_bytes {
+            return Err("OTA artifact file_size_bytes out of allowed bounds".into());
+        }
+        let clean_sha = self.sha256_hex.trim();
+        if clean_sha.len() != 64 || !clean_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err("OTA artifact sha256_hex must be 64 hex chars".into());
+        }
+        let pk_bytes = hex_decode_32(authority_pubkey_hex)?;
+        let sig_bytes = hex_decode_64(&self.signature_hex)?;
+        let verifying =
+            VerifyingKey::from_bytes(&pk_bytes).map_err(|e| format!("bad authority pubkey: {e}"))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying
+            .verify(self.canonical_payload().as_bytes(), &signature)
+            .map_err(|e| format!("invalid client OTA Ed25519 signature: {e}"))
+    }
+
+    /// Checks whether this `UiBundle` is safe to hot-mount on a client running `native_version` and `client_ipc_abi`.
+    pub fn is_ui_compatible_with_client(&self, native_version: &str, client_ipc_abi: u32) -> bool {
+        if self.kind != OtaArtifactKind::UiBundle || !self.enabled {
+            return false;
+        }
+        if self.required_ipc_abi != client_ipc_abi {
+            return false;
+        }
+        // User rule #2: `0.1.8.00xx` minor builds hot-update UI directly; `0.1.9.xxxx` (3rd segment change)
+        // is a major baseline update and MUST NOT hot-mount onto an older `0.1.8` native binary.
+        if !is_same_major_minor_patch(&self.version, native_version) {
+            return false;
+        }
+        let min_nat = self.min_native_version.trim();
+        if !min_nat.is_empty() && is_newer_semver(min_nat, native_version) {
+            return false;
+        }
+        true
+    }
+}
+
+/// Public response returned by `GET /v1/releases/ota-manifest` telling the client the fastest safe
+/// upgrade path (`none`, `ui_hot`, `core_silent`, or `full_installer`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientOtaManifestResponse {
+    pub product: String,
+    pub platform_slot: String,
+    pub authority_pubkey_hex: String,
+    /// `"none"` | `"ui_hot"` | `"core_silent"` | `"full_installer"`
+    pub recommended_action: String,
+    /// True when the latest available version crosses a 3-segment SemVer boundary (`0.1.8` -> `0.1.9`).
+    #[serde(default)]
+    pub is_major_baseline_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_bundle: Option<SignedClientOtaArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_patch: Option<SignedClientOtaArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_full_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_full_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_full_sha256: Option<String>,
+    #[serde(default)]
+    pub latest_full_size_bytes: u64,
+    #[serde(default)]
+    pub latest_full_file_name: String,
 }
 
 /// Ed25519-signed immutable binary update manifest pushed from `KuKu Cloud` to Official Relay Nodes.
@@ -1055,9 +1235,13 @@ pub enum SignalEnvelope {
         policy: EntitlementPolicy,
         nodes: Vec<MeshNodeSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        network_profile: Option<crate::policy::DynamicNetworkProfile>,
+        network_profile: Option<Box<crate::policy::DynamicNetworkProfile>>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         relay_nodes: Vec<OfficialRelayNodeCert>,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        avatar: String,
     },
     Heartbeat {
         device_id: String,
@@ -1112,6 +1296,14 @@ pub enum SignalEnvelope {
     },
     PolicyUpdated {
         policy: EntitlementPolicy,
+    },
+    /// Real-time profile (nickname / avatar) sync pushed to all online devices of the same account.
+    ProfileUpdated {
+        display_name: String,
+        #[serde(default)]
+        avatar: String,
+        #[serde(default)]
+        updated_at_ms: u64,
     },
     /// Hot-reloaded transport, P2P race & QoS profile broadcast live to all connected devices.
     NetworkProfileUpdated {
