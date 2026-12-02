@@ -112,7 +112,7 @@ impl AnonymousCrashReportRequest {
         };
         self.app_version = truncate_chars(&scrub_crash_text(self.app_version.trim()), 64);
         if self.app_version.is_empty() {
-            self.app_version = crate::KUKU_APP_DISPLAY_VERSION.to_owned();
+            self.app_version = crate::app_display_version();
         }
         self.crash_kind = truncate_chars(&scrub_crash_text(self.crash_kind.trim()), 64);
         if self.crash_kind.is_empty() {
@@ -761,7 +761,7 @@ pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
         Some(m) => (m.product, m.app_version, m.started_at_ms, m.breadcrumbs),
         None => (
             "kuku-remote".to_owned(),
-            crate::KUKU_APP_DISPLAY_VERSION.to_owned(),
+            crate::app_display_version(),
             now,
             Vec::new(),
         ),
@@ -902,7 +902,7 @@ pub fn load_pending_crash_report(
                             Some(m) => (m.product, m.app_version, m.breadcrumbs),
                             None => (
                                 "kuku-remote".to_owned(),
-                                crate::KUKU_APP_DISPLAY_VERSION.to_owned(),
+                                crate::app_display_version(),
                                 Vec::new(),
                             ),
                         };

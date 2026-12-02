@@ -17,25 +17,26 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use cloud::{
-    CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, CloudChangePasswordRequest,
-    CloudDeleteAccountRequest, CloudFeedbackLookupRequest, CloudFeedbackLookupTicket,
-    CloudFeedbackReplyPublic, CloudFeedbackStatusItem, CloudFeedbackSubmitRequest,
-    CloudFeedbackSubmitResponse, CloudForgotPasswordRequest, CloudForgotPasswordResponse,
-    CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse, CloudQrConfirmRequest,
-    CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest,
-    CloudRegisterRequest, CloudRemoteDeviceSignOutRequest, CloudResetPasswordRequest,
-    CloudUpdateProfileRequest, CloudUserProfileResponse,
+    CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, ClientOtaManifestResponse,
+    CloudChangePasswordRequest, CloudDeleteAccountRequest, CloudFeedbackLookupRequest,
+    CloudFeedbackLookupTicket, CloudFeedbackReplyPublic, CloudFeedbackStatusItem,
+    CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse, CloudForgotPasswordRequest,
+    CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse,
+    CloudQrConfirmRequest, CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse,
+    CloudRefreshRequest, CloudRegisterRequest, CloudRemoteDeviceSignOutRequest,
+    CloudResetPasswordRequest, CloudUpdateProfileRequest, CloudUserProfileResponse,
     DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease, DeviceTrustMode, FeedbackScreenshotUpload,
     FeedbackSystemDiagnostics, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
-    MeshNodeSummary, OfficialRelayNodeCert, PublicChangelogEntry, RELAY_DEFAULT_NODE_PORT,
-    RelayNodeOwnership, RelayNodeRttProbe,
-    RelaySessionRequest, RelaySessionTicket, RelayTransportCapabilities, SelfHostedPeerAnnounce,
-    SelfHostedPeerSummary, SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope,
+    MeshNodeSummary, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, OfficialRelayNodeCert, OtaArtifactKind,
+    PublicChangelogEntry,
+    RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership, RelayNodeRttProbe, RelaySessionRequest,
+    RelaySessionTicket, RelayTransportCapabilities, SelfHostedPeerAnnounce, SelfHostedPeerSummary,
+    SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope, SignedClientOtaArtifact,
     SignedCloudEndpointDirective, SignedRelayUpdateManifest, TransportPathKind,
     account_hint_for_user, derive_peer_code, format_peer_code, hex_decode_vec, hex_encode,
-    hmac_sha256_hex, is_newer_semver, normalize_peer_code, normalize_private_node_ws_url,
-    parse_semver_triple, private_node_scope_id, split_relay_substream_sid,
-    validate_self_hosted_access_key, ws_to_http_base,
+    hmac_sha256_hex, is_newer_semver, is_same_major_minor_patch, normalize_peer_code,
+    normalize_private_node_ws_url, parse_semver_triple, parse_version_quad, private_node_scope_id,
+    split_relay_substream_sid, validate_self_hosted_access_key, ws_to_http_base,
 };
 pub use crash::{
     AnonymousCrashReportRequest, AnonymousCrashReportResponse, CRASH_REPORT_API_PATH,
@@ -51,7 +52,11 @@ pub use diag::{
     get_diagnostic_log_snapshot, init_diagnostic_logger, record_diag, scrub_diagnostic_local_text,
     scrub_diagnostic_upload_text,
 };
-pub use policy::{DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION};
+pub use policy::{
+    DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_BASE_SEMVER, KUKU_APP_DISPLAY_VERSION,
+    KUKU_REMOTE_IPC_ABI, active_ota_ui_version, app_display_version, native_build_version,
+    register_native_build_version, set_active_ota_ui_version,
+};
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
     AUDIO_CODEC_IMA_ADPCM_STEREO, AUDIO_CODEC_PCM16_LE, AUDIO_HEADER_LEN, AudioFrameHeader,
@@ -1604,5 +1609,50 @@ mod tests {
         assert!(hm_pc_granted.input.hid_keyboard);
         assert_eq!(hm_pc_granted.input.multitouch_slots, 10);
         assert_eq!(hm_pc_granted.desktop.as_ref().unwrap().monitor_count, 2);
+    }
+
+    #[test]
+    fn signed_client_ota_artifact_enforces_ed25519_abi_and_major_patch_boundaries() {
+        use ed25519_dalek::SigningKey;
+
+        assert!(is_same_major_minor_patch("0.1.8.0035", "0.1.8.0036"));
+        assert!(!is_same_major_minor_patch("0.1.8.0035", "0.1.9.0001"));
+
+        let secret = [21u8; 32];
+        let secret_hex = hex_encode(&secret);
+        let pubkey_hex = hex_encode(&SigningKey::from_bytes(&secret).verifying_key().to_bytes());
+
+        let mut ui_art = SignedClientOtaArtifact {
+            id: "ota-ui-0036".into(),
+            product: "kuku-remote".into(),
+            kind: OtaArtifactKind::UiBundle,
+            platform: "any".into(),
+            channel: "stable".into(),
+            version: "0.1.8.0036".into(),
+            baseline_semver: "0.1.8".into(),
+            required_ipc_abi: KUKU_REMOTE_IPC_ABI,
+            min_native_version: "0.1.8.0020".into(),
+            download_url: "https://downloads.kukuvm.com/remote/ota/ui-bundle-0.1.8.0036.tar.gz".into(),
+            sha256_hex: "a".repeat(64),
+            file_size_bytes: 409_600,
+            enabled: true,
+            issued_at_ms: 10_000,
+            expires_at_ms: 90_000,
+            signature_hex: String::new(),
+        };
+        ui_art.sign_with_secret_hex(&secret_hex).unwrap();
+        assert!(ui_art.verify_with_authority_pubkey(&pubkey_hex, 20_000, false).is_ok());
+
+        // Minor 4th-segment update (`0.1.8.0035` -> `0.1.8.0036`) with matching ABI is compatible
+        assert!(ui_art.is_ui_compatible_with_client("0.1.8.0035", KUKU_REMOTE_IPC_ABI));
+        // Wrong IPC ABI must NOT hot-mount
+        assert!(!ui_art.is_ui_compatible_with_client("0.1.8.0035", KUKU_REMOTE_IPC_ABI + 1));
+        // Crossing 3rd segment (`0.1.7.0099` vs `0.1.8.0036`) is a major baseline update -> reject UI-only OTA
+        assert!(!ui_art.is_ui_compatible_with_client("0.1.7.0099", KUKU_REMOTE_IPC_ABI));
+
+        // Tampering with URL invalidates Ed25519 signature
+        let mut tampered = ui_art.clone();
+        tampered.download_url = "https://evil.example.com/ui.tar.gz".into();
+        assert!(tampered.verify_with_authority_pubkey(&pubkey_hex, 20_000, false).is_err());
     }
 }
