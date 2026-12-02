@@ -708,11 +708,31 @@ pub struct CloudLoginResponse {
     pub user_id: String,
     pub email: String,
     pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
     pub access_token: String,
     #[serde(default)]
     pub refresh_token: String,
     pub policy: EntitlementPolicy,
     pub lease: DeviceMeshLease,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CloudUpdateProfileRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudUserProfileResponse {
+    pub user_id: String,
+    pub email: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1009,6 +1029,10 @@ pub struct CloudRemoteDeviceSignOutRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudPolicyRefreshResponse {
     pub user_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub avatar: String,
     pub policy: EntitlementPolicy,
     pub lease: DeviceMeshLease,
 }

@@ -24,6 +24,7 @@ pub use cloud::{
     CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse, CloudQrConfirmRequest,
     CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest,
     CloudRegisterRequest, CloudRemoteDeviceSignOutRequest, CloudResetPasswordRequest,
+    CloudUpdateProfileRequest, CloudUserProfileResponse,
     DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease, DeviceTrustMode, FeedbackScreenshotUpload,
     FeedbackSystemDiagnostics, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
     MeshNodeSummary, OfficialRelayNodeCert, PublicChangelogEntry, RELAY_DEFAULT_NODE_PORT,
