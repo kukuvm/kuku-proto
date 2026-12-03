@@ -12,9 +12,14 @@ use crate::{AndroidApkFlavor, EntitlementPolicy, RemoteNodeKind, RemoteTargetSum
 
 pub const CLOUD_DEFAULT_HTTP_PORT: u16 = 17680;
 pub const DEFAULT_OFFICIAL_CLOUD_URL: &str = "https://api.kukuvm.com";
-/// Pinned Ed25519 verifying key for official `KuKu Cloud` OTA release artifacts (`UI OTA` & Desktop `Core OTA`).
+/// Air-gapped offline Ed25519 verifying key (`~/.kukuvm/signing/kuku-offline-ota-ed25519.pem`)
+/// for official `KuKu` Client Split OTA (`UI OTA` & Desktop `Core OTA`) and root control-plane
+/// endpoint migration (`SignedCloudEndpointDirective`).
+///
+/// Zero Server-Trust Invariant: The corresponding private key NEVER resides on Signaling Server or inside
+/// `KuKu Cloud`; Signaling Server only verifies pre-signed manifests against this public key.
 pub const OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX: &str =
-    "b6206b7c1bc8c603207defdf8300693fc92f3c8d541d8b30e7f1e2c98bff8141";
+    "3560eafd1fe5ec6ae60d4a55062cad37da7a46d1b6b16f9f20e5270c939a022a";
 pub const RELAY_DEFAULT_NODE_PORT: u16 = 17690;
 pub const CLOUD_LEASE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const MIN_SELF_HOSTED_ACCESS_KEY_LEN: usize = 8;
@@ -1084,6 +1089,8 @@ pub struct MeshNodeSummary {
     pub node_kind: RemoteNodeKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub apk_flavor: Option<AndroidApkFlavor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_hex: Option<String>,
     pub online: bool,
     pub krp_port: u16,
     #[serde(default)]
@@ -1269,6 +1276,8 @@ pub enum SignalEnvelope {
         policy: EntitlementPolicy,
         #[serde(default)]
         is_self_hosted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_cert: Option<OfficialRelayNodeCert>,
     },
     /// Ephemeral client-to-host custom self-hosted relay trigger forwarded purely in RAM by signaling.
     /// `KuKu Cloud` NEVER stores, logs, inspects, or dials `relay_ws_url`.
