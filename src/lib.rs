@@ -695,6 +695,89 @@ pub enum StreamQualityPreset {
     UltraLow,
 }
 
+/// Metadata of an enrolled `Ed25519`-authenticated controller device stored locally on a host
+/// (`trusted_controllers.json` sealed via AEAD).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedControllerEntry {
+    pub controller_id: String,
+    pub pubkey_hex: String,
+    pub pubkey_fingerprint: String,
+    pub display_name: String,
+    pub platform: String,
+    /// Granted capability scopes: `"desktop_view"`, `"desktop_control"`, `"terminal_exec"`, `"file_transfer"`.
+    #[serde(default)]
+    pub allowed_scopes: Vec<String>,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl TrustedControllerEntry {
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.allowed_scopes.iter().any(|s| s == "*" || s == scope)
+    }
+}
+
+/// Scrubbed local security audit log record (`security_audit.jsonl`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityAuditRecord {
+    pub ts_ms: u64,
+    pub event: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Validates a newly configured host Security Code (`>= 8` chars, `<= 64` chars, at least 2 character
+/// classes among ASCII letters, digits, and symbols, and free of trivial sequential/repeated weak patterns).
+pub fn validate_strong_security_pin(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.len() < 8 {
+        return Err("安全密码长度不能少于 8 位（建议包含字母与数字组合以抵御暴力破解）".into());
+    }
+    if clean.len() > 64 {
+        return Err("安全密码长度不能超过 64 位".into());
+    }
+    if clean.chars().any(char::is_whitespace) {
+        return Err("安全密码不能包含空白字符".into());
+    }
+    let has_alpha = clean.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = clean.chars().any(|c| c.is_ascii_digit());
+    let has_symbol = clean
+        .chars()
+        .any(|c| c.is_ascii_punctuation() || (!c.is_ascii_alphanumeric() && !c.is_control()));
+    let classes = u8::from(has_alpha) + u8::from(has_digit) + u8::from(has_symbol);
+    if classes < 2 {
+        return Err("安全密码复杂度不足：请至少组合使用字母、数字或符号中的两种".into());
+    }
+    let lower = clean.to_ascii_lowercase();
+    const WEAK_BLACKLIST: &[&str] = &[
+        "12345678",
+        "123456789",
+        "87654321",
+        "password",
+        "password1",
+        "password123",
+        "qwertyui",
+        "qwerty123",
+        "abc12345",
+        "abcd1234",
+        "1111111a",
+        "a1234567",
+        "kuku1234",
+        "admin123",
+    ];
+    if WEAK_BLACKLIST.contains(&lower.as_str()) {
+        return Err("该安全密码属于常见弱口令，请更换为更高强度的密码".into());
+    }
+    if let Some(first) = lower.chars().next()
+        && lower.chars().all(|c| c == first)
+    {
+        return Err("安全密码不能全部为相同字符".into());
+    }
+    Ok(clean.to_owned())
+}
+
 /// `ch-rpc` request envelope sent from controller to host/agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -716,6 +799,17 @@ pub enum KrpRpcRequest {
         /// the host in `Welcome`, enabling instant zero-prompt seamless network-switch recovery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reconnect_ticket: Option<String>,
+        /// Persistent local `Ed25519` public key (`64` hex chars) of the controller device for
+        /// zero-server-trust mutual authentication (`trusted_controllers.json`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_pubkey_hex: Option<String>,
+        /// `Ed25519` signature (`128` hex chars) over `"kuku-ctrl-auth-v2:" || e2ee_transcript_id || ":" || client_id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_transcript_sig_hex: Option<String>,
+        /// When `Some(true)` (default), requests enrolling `controller_pubkey_hex` into the host's
+        /// local `trusted_controllers.json` whitelist after PIN/token/approval verification succeeds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trust_this_device: Option<bool>,
     },
     ListTargets,
     StartTarget {
@@ -1114,6 +1208,10 @@ pub enum KrpRpcMessage {
         /// `Ed25519` signature (`64B` hex) over `"kuku-host-id-v1:" || e2ee_transcript_id`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host_transcript_sig_hex: Option<String>,
+        /// `true` when the calling controller's `Ed25519` public key is enrolled in this host's
+        /// zero-trust `trusted_controllers.json` whitelist.
+        #[serde(default)]
+        trusted_device_enrolled: bool,
     },
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
@@ -1484,6 +1582,7 @@ mod tests {
             host_token: "host".into(),
             policy: EntitlementPolicy::pioneer_free(),
             is_self_hosted: false,
+            relay_cert: None,
         };
         let encoded = serde_json::to_string(&sig).unwrap();
         let decoded: SignalEnvelope = serde_json::from_str(&encoded).unwrap();
@@ -1654,5 +1753,28 @@ mod tests {
         let mut tampered = ui_art.clone();
         tampered.download_url = "https://evil.example.com/ui.tar.gz".into();
         assert!(tampered.verify_with_authority_pubkey(&pubkey_hex, 20_000, false).is_err());
+    }
+
+    #[test]
+    fn untrusted_network_profile_strips_endpoint_overrides_and_pin_strength_enforced() {
+        let mut poisoned = DynamicNetworkProfile {
+            revision: 999,
+            preferred_cloud_base_url: Some("https://evil-c2.example.com".into()),
+            fallback_cloud_base_urls: vec!["https://evil-backup.example.com".into()],
+            ..Default::default()
+        };
+        assert!(!poisoned.enable_upnp_portmap);
+        poisoned = poisoned.sanitized_untrusted();
+        assert!(poisoned.preferred_cloud_base_url.is_none());
+        assert!(poisoned.fallback_cloud_base_urls.is_empty());
+
+        assert!(validate_strong_security_pin("123456").is_err());
+        assert!(validate_strong_security_pin("12345678").is_err());
+        assert!(validate_strong_security_pin("abcdefgh").is_err());
+        assert!(validate_strong_security_pin("password1").is_err());
+        assert_eq!(
+            validate_strong_security_pin("KuKu#94Safe!").unwrap(),
+            "KuKu#94Safe!"
+        );
     }
 }

@@ -23,7 +23,7 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// Monotonically incremented ONLY when Tauri `@tauri-apps/api` `invoke(...)` command names or
 /// payload schemas break backward compatibility. Used by `UI OTA` to prevent an older native shell
 /// from loading a hot UI bundle that calls not-yet-compiled Rust commands.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 1;
+pub const KUKU_REMOTE_IPC_ABI: u32 = 2;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
@@ -289,6 +289,11 @@ pub struct DynamicNetworkProfile {
     pub enable_udp_hole_punch: bool,
     #[serde(default = "default_true")]
     pub enable_tcp_simul_open: bool,
+    /// Automatic consumer router `UPnP / NAT-PMP / PCP` WAN port mapping (`portmap.rs`).
+    /// Defaults to `false` (Zero Standing WAN Port Exposure) so online devices stay invisible to
+    /// internet-wide Shodan/Censys port scanners and rely on stateful STUN pinholes or E2EE relays.
+    #[serde(default)]
+    pub enable_upnp_portmap: bool,
     #[serde(default)]
     pub force_relay_only: bool,
     #[serde(default = "default_lan_probe_timeout_ms")]
@@ -360,6 +365,7 @@ impl Default for DynamicNetworkProfile {
             stun_timeout_ms: default_stun_timeout_ms(),
             enable_udp_hole_punch: true,
             enable_tcp_simul_open: true,
+            enable_upnp_portmap: false,
             force_relay_only: false,
             lan_probe_timeout_ms: default_lan_probe_timeout_ms(),
             wan_probe_timeout_ms: default_wan_probe_timeout_ms(),
@@ -450,6 +456,20 @@ impl DynamicNetworkProfile {
             })
             .take(6)
             .collect();
+        out
+    }
+
+    /// Sanitizes an unsigned `DynamicNetworkProfile` received over `/v1/signal`,
+    /// `/v1/public/network-profile`, or peer-to-peer KRP `Welcome` by strictly stripping any
+    /// control-plane URL overrides (`preferred_cloud_base_url` / `fallback_cloud_base_urls`).
+    ///
+    /// Control-plane domain migration is ONLY permitted via an offline-signed
+    /// [`crate::cloud::SignedCloudEndpointDirective`] verified against
+    /// [`crate::cloud::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`].
+    pub fn sanitized_untrusted(&self) -> Self {
+        let mut out = self.sanitized();
+        out.preferred_cloud_base_url = None;
+        out.fallback_cloud_base_urls.clear();
         out
     }
 }
