@@ -1,9 +1,9 @@
 //! Binary wire codec for `KRP v1` real-time channels (`ch-input` & `ch-video`, `docs/08` §5.2–5.3).
 //!
 //! - `ch-input` opcodes `0x01..=0x08` avoid all JSON overhead on the hot input path; `0x01`
-//!   (`MultitouchBatch`) uses the exact 16-byte Little-Endian `TouchSlotRecord` layout proven in
-//!   `apps/kukuvm/src-tauri/src/frame_ws.rs`, while `0x06..=0x08` reserve native desktop pointer,
-//!   high-res scroll, and zero-lag cursor shape sync for future Windows/macOS host remote control.
+//!   (`MultitouchBatch`) uses the exact 16-byte Little-Endian `TouchSlotRecord` layout proven across
+//!   high-refresh touch virtualization hosts, while `0x06..=0x08` carry native desktop pointer,
+//!   high-res scroll, and zero-lag cursor shape sync for Windows/macOS/Linux host remote control.
 //! - `ch-video` opcode `0x10` frames carry a compact 24-byte header (`source_id`, `codec`,
 //!   `rotation_deg`, `width`, `height`, `seq`, `payload`) supporting H.264/HEVC Annex-B NALUs,
 //!   zlib-compressed RGBA, or raw RGBA.

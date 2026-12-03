@@ -2,9 +2,9 @@
 //! `docs/08-KUKU-REMOTE-ARCHITECTURE.md`).
 //!
 //! Shared identically across:
-//! 1. `apps/kuku-remote` (Windows, Linux, macOS, iOS, Android 3 flavors)
-//! 2. `apps/kukuvm` (Apple Silicon Host Agent & Outbound Phone Controller)
-//! 3. `services/KuKu Cloud` (100% Rust Account, Signaling, Relay & Admin Console)
+//! 1. `kuku-remote` (Windows, Linux, macOS, iOS, Android 3 flavors, HarmonyOS)
+//! 2. Desktop & Mobile Host Virtualization / Remote Agents
+//! 3. Official KuKu Cloud Signaling & Mesh Services
 
 pub mod cloud;
 pub mod crash;
@@ -244,7 +244,7 @@ impl TerminalTargetCapabilities {
                     "wsl".to_owned(),
                 ],
                 "powershell".to_owned(),
-                true,
+                false,
             ),
             RemoteNodeKind::MacOsDesktop => (
                 "unix_pty".to_owned(),
