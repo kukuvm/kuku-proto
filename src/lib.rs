@@ -810,6 +810,11 @@ pub enum KrpRpcRequest {
         /// local `trusted_controllers.json` whitelist after PIN/token/approval verification succeeds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trust_this_device: Option<bool>,
+        /// Optional Ed25519-signed `DeviceMeshLease` issued by `KuKu Cloud` proving `account_user_id`
+        /// cryptographically (`verify_with_authority_pubkey`) so Official Node same-account sessions
+        /// connect seamlessly without permitting unsigned `account_user_id` spoofing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_lease: Option<Box<DeviceMeshLease>>,
     },
     ListTargets,
     StartTarget {
