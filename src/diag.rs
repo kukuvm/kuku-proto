@@ -7,7 +7,7 @@
 //!    capped at `384 KiB` each = `<= 768 KiB` total) + automatic 7-day garbage collection + 3s flood
 //!    coalescing + sticky `WARN`/`ERROR` ring so critical errors are never evicted by noisy `INFO`s.
 //! 2. **Customer Feedback Ready**: [`get_diagnostic_log_snapshot`] exports a compact, subnet-safe
-//!    redacted log excerpt (preserving IPv4 class like `192.168.*.*:17582`, `198.18.*.*`, `203.0.*.*`
+//!    redacted log excerpt (preserving IPv4 class like `192.168.*.*:17582`, `198.18.*.*`, `47.99.*.*`
 //!    so LAN vs Fake-IP TUN vs Public Relay remains 100% diagnosable without exposing exact IPs/PII).
 //! 3. **Direct `adb` Readability on Release-Signed Android APKs**:
 //!    - Mirrors every event to Android native `logcat` under tag `KuKuDiag` (`adb logcat -d -s KuKuDiag`),
