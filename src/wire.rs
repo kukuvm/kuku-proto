@@ -26,6 +26,8 @@ pub const OP_INPUT_WHEEL_SCROLL: u8 = 0x07;
 pub const OP_CURSOR_SHAPE_SYNC: u8 = 0x08;
 /// Downstream native input injection acknowledgement (`docs/11` §5.2 & §8.3 Layer-2 receipt).
 pub const OP_INPUT_ACK: u8 = 0x09;
+/// Upstream unconditional modifier & pointer button release packet (`ReleaseAllModifiers`).
+pub const OP_INPUT_RELEASE_ALL: u8 = 0x0A;
 /// Downstream video frame packet (`ch-video`).
 pub const OP_VIDEO_FRAME: u8 = 0x10;
 /// Upstream video frame acknowledgement & keyframe request (`ch-video` QoS feedback).
@@ -131,6 +133,8 @@ pub enum CursorShapeKind {
     NotAllowed = 10,
     Wait = 11,
     Hidden = 12,
+    /// Host OS cursor is already composited into the video stream; controller must hide its local cursor.
+    EmbeddedInVideo = 13,
 }
 
 impl CursorShapeKind {
@@ -149,6 +153,7 @@ impl CursorShapeKind {
             10 => Some(Self::NotAllowed),
             11 => Some(Self::Wait),
             12 => Some(Self::Hidden),
+            13 => Some(Self::EmbeddedInVideo),
             _ => None,
         }
     }
@@ -167,18 +172,29 @@ impl CursorShapeKind {
             Self::NeswResize => "nesw-resize",
             Self::NotAllowed => "not-allowed",
             Self::Wait => "wait",
-            Self::Hidden => "none",
+            Self::Hidden | Self::EmbeddedInVideo => "none",
         }
     }
 }
 
 /// Compact 7-byte downstream cursor shape sync packet (`OP_CURSOR_SHAPE_SYNC = 0x08`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorShapeSync {
     pub shape: CursorShapeKind,
     pub visible: bool,
     pub hot_x: u16,
     pub hot_y: u16,
+}
+
+impl Default for CursorShapeSync {
+    fn default() -> Self {
+        Self {
+            shape: CursorShapeKind::Default,
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+        }
+    }
 }
 
 impl CursorShapeSync {
@@ -275,6 +291,13 @@ impl VideoFrameCodec {
     }
 }
 
+/// Optional 6th-byte lock-key state bitmask on `OP_INPUT_HID_KEY` (`KrpInputPacket::HidKey::lock_flags`).
+/// Preserves 5-byte wire compatibility when `lock_flags == 0`.
+pub const HID_LOCK_FLAG_CAPS_SYNC: u8 = 0x01;
+pub const HID_LOCK_FLAG_CAPS_ON: u8 = 0x02;
+pub const HID_LOCK_FLAG_NUM_SYNC: u8 = 0x04;
+pub const HID_LOCK_FLAG_NUM_ON: u8 = 0x08;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum KrpInputPacket {
     Multitouch {
@@ -285,6 +308,7 @@ pub enum KrpInputPacket {
         usb_hid_usage: u16,
         pressed: bool,
         modifiers: u8,
+        lock_flags: u8,
     },
     NavAction(NavActionCode),
     TextCommit(String),
@@ -310,6 +334,8 @@ pub enum KrpInputPacket {
         dx: f32,
         dy: f32,
     },
+    /// Unconditionally releases all held keyboard modifiers (`Ctrl`/`Shift`/`Alt`/`Meta`) and mouse buttons on the host.
+    ReleaseAll,
 }
 
 impl KrpInputPacket {
@@ -333,12 +359,16 @@ impl KrpInputPacket {
                 usb_hid_usage,
                 pressed,
                 modifiers,
+                lock_flags,
             } => {
-                let mut buf = Vec::with_capacity(5);
+                let mut buf = Vec::with_capacity(if *lock_flags != 0 { 6 } else { 5 });
                 buf.push(OP_INPUT_HID_KEY);
                 buf.extend_from_slice(&usb_hid_usage.to_le_bytes());
                 buf.push(u8::from(*pressed));
                 buf.push(*modifiers);
+                if *lock_flags != 0 {
+                    buf.push(*lock_flags);
+                }
                 buf
             }
             Self::NavAction(code) => vec![OP_INPUT_NAV_ACTION, *code as u8],
@@ -393,6 +423,7 @@ impl KrpInputPacket {
                 buf.extend_from_slice(&dy.to_le_bytes());
                 buf
             }
+            Self::ReleaseAll => vec![OP_INPUT_RELEASE_ALL],
         }
     }
 
@@ -436,6 +467,7 @@ impl KrpInputPacket {
                     usb_hid_usage: u16::from_le_bytes([rest[0], rest[1]]),
                     pressed: rest[2] != 0,
                     modifiers: rest[3],
+                    lock_flags: rest.get(4).copied().unwrap_or(0),
                 })
             }
             OP_INPUT_NAV_ACTION => {
@@ -495,6 +527,7 @@ impl KrpInputPacket {
                     dy: f32::from_le_bytes([rest[5], rest[6], rest[7], rest[8]]),
                 })
             }
+            OP_INPUT_RELEASE_ALL => Ok(Self::ReleaseAll),
             other => Err(KrpError::InvalidWirePacket(format!(
                 "unsupported input opcode 0x{other:02x}"
             ))),
@@ -1297,5 +1330,47 @@ pub fn decode_audio_frame_to_interleaved_i16(
         other => Err(KrpError::InvalidWirePacket(format!(
             "unsupported audio codec {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod wire_lock_flag_tests {
+    use super::*;
+
+    #[test]
+    fn hid_key_preserves_5_byte_legacy_layout_and_roundtrips_6_byte_lock_flags() {
+        let plain = KrpInputPacket::HidKey {
+            usb_hid_usage: 0x04,
+            pressed: true,
+            modifiers: 0x02,
+            lock_flags: 0,
+        };
+        let enc5 = plain.encode();
+        assert_eq!(enc5.len(), 5, "zero lock_flags must stay 5 bytes");
+        assert_eq!(KrpInputPacket::decode(&enc5).unwrap(), plain);
+
+        let with_locks = KrpInputPacket::HidKey {
+            usb_hid_usage: 0x04,
+            pressed: true,
+            modifiers: 0,
+            lock_flags: HID_LOCK_FLAG_CAPS_SYNC | HID_LOCK_FLAG_CAPS_ON | HID_LOCK_FLAG_NUM_SYNC,
+        };
+        let enc6 = with_locks.encode();
+        assert_eq!(enc6.len(), 6, "non-zero lock_flags must emit 6th byte");
+        assert_eq!(KrpInputPacket::decode(&enc6).unwrap(), with_locks);
+    }
+
+    #[test]
+    fn cursor_shape_sync_defaults_to_visible_default_arrow() {
+        let def = CursorShapeSync::default();
+        assert_eq!(def.shape, CursorShapeKind::Default);
+        assert!(
+            def.visible,
+            "CursorShapeSync::default() must be visible so initial controller sync never hides the cursor"
+        );
+        assert_eq!((def.hot_x, def.hot_y), (0, 0));
+        assert_eq!(def.shape.as_css_cursor(), "default");
+        let raw = def.encode();
+        assert_eq!(CursorShapeSync::decode(&raw).unwrap(), def);
     }
 }

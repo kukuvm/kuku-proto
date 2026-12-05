@@ -12,6 +12,8 @@ use crate::{AndroidApkFlavor, EntitlementPolicy, RemoteNodeKind, RemoteTargetSum
 
 pub const CLOUD_DEFAULT_HTTP_PORT: u16 = 17680;
 pub const DEFAULT_OFFICIAL_CLOUD_URL: &str = "https://api.kukuvm.com";
+pub const DEFAULT_REMOTE_CONTROL_CENTER_URL: &str = "https://control-remote.kukuvm.com";
+pub const DEFAULT_VM_CONTROL_CENTER_URL: &str = "https://control.kukuvm.com";
 /// Air-gapped offline Ed25519 verifying key (`~/.kukuvm/signing/kuku-offline-ota-ed25519.pem`)
 /// for official `KuKu` Client Split OTA (`UI OTA` & Desktop `Core OTA`) and root control-plane
 /// endpoint migration (`SignedCloudEndpointDirective`).
@@ -246,6 +248,10 @@ pub struct ClientOtaManifestResponse {
     pub latest_full_size_bytes: u64,
     #[serde(default)]
     pub latest_full_file_name: String,
+    /// Optional structured bilingual changelog entry matching the target update version so clients
+    /// can display release notes immediately before downloading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_changelog: Option<PublicChangelogEntry>,
 }
 
 /// Ed25519-signed immutable binary update manifest pushed from `KuKu Cloud` to Official Relay Nodes.
@@ -1112,6 +1118,24 @@ pub struct RelayNodeRttProbe {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelaySessionRequest {
     pub target_device_id: String,
+    #[serde(
+        default,
+        alias = "controllerDeviceId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub controller_device_id: Option<String>,
+    #[serde(
+        default,
+        alias = "controllerDeviceName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub controller_device_name: Option<String>,
+    #[serde(
+        default,
+        alias = "controllerOs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub controller_os: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_relay_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1206,6 +1230,97 @@ pub struct CloudQrStatusResponse {
     pub idle_timeout_mins: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<CloudLoginResponse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicOAuthProviderBrief {
+    pub provider_code: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub icon_url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAppSsoStartRequest {
+    /// `"kuku-remote"` (`control-remote.kukuvm.com`) | `"kukuvm"` (`control.kukuvm.com`)
+    pub product: String,
+    /// Lowercase 64-char SHA-256 hex digest of the client's 256-bit `code_verifier`.
+    pub code_challenge_sha256: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub os_platform: String,
+    pub node_kind: RemoteNodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apk_flavor: Option<AndroidApkFlavor>,
+    #[serde(default)]
+    pub public_key_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loopback_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAppSsoStartResponse {
+    pub ticket_id: String,
+    pub verification_code: String,
+    pub authorize_url: String,
+    pub control_origin: String,
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub oauth_providers: Vec<PublicOAuthProviderBrief>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAppSsoPollRequest {
+    pub code_verifier: String,
+    pub device_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudAppSsoPollResponse {
+    /// `"pending" | "approved" | "expired" | "cancelled"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_name: Option<String>,
+    #[serde(default)]
+    pub trust_mode: DeviceTrustMode,
+    #[serde(default = "default_temp_idle_timeout_mins")]
+    pub idle_timeout_mins: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<CloudLoginResponse>,
+}
+
+/// Computes lowercase 64-char SHA-256 hex digest of `input` (used for App SSO PKCE `S256` verification).
+pub fn sha256_hex_str(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex_encode(&digest)
+}
+
+/// Resolves the canonical Control Center origin (`https://control-remote.kukuvm.com` vs
+/// `https://control.kukuvm.com`) for `product`, while preserving custom/loopback dev origins.
+pub fn resolve_control_center_origin_for_product(
+    product: &str,
+    configured_cloud_url: Option<&str>,
+) -> String {
+    if let Some(raw) = configured_cloud_url {
+        let clean = raw.trim().trim_end_matches('/');
+        if !clean.is_empty()
+            && !clean.eq_ignore_ascii_case("https://api.kukuvm.com")
+            && !clean.eq_ignore_ascii_case("https://cloud.kukuvm.com")
+            && !clean.eq_ignore_ascii_case("https://control-remote.kukuvm.com")
+            && !clean.eq_ignore_ascii_case("https://control.kukuvm.com")
+        {
+            return clean.to_owned();
+        }
+    }
+    if product.trim().eq_ignore_ascii_case("kukuvm") {
+        DEFAULT_VM_CONTROL_CENTER_URL.to_owned()
+    } else {
+        DEFAULT_REMOTE_CONTROL_CENTER_URL.to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

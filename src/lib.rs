@@ -18,25 +18,28 @@ use thiserror::Error;
 
 pub use cloud::{
     CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, ClientOtaManifestResponse,
-    CloudChangePasswordRequest, CloudDeleteAccountRequest, CloudFeedbackLookupRequest,
-    CloudFeedbackLookupTicket, CloudFeedbackReplyPublic, CloudFeedbackStatusItem,
-    CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse, CloudForgotPasswordRequest,
-    CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse,
-    CloudQrConfirmRequest, CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse,
-    CloudRefreshRequest, CloudRegisterRequest, CloudRemoteDeviceSignOutRequest,
-    CloudResetPasswordRequest, CloudUpdateProfileRequest, CloudUserProfileResponse,
-    DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease, DeviceTrustMode, FeedbackScreenshotUpload,
+    CloudAppSsoPollRequest, CloudAppSsoPollResponse, CloudAppSsoStartRequest,
+    CloudAppSsoStartResponse, CloudChangePasswordRequest, CloudDeleteAccountRequest,
+    CloudFeedbackLookupRequest, CloudFeedbackLookupTicket, CloudFeedbackReplyPublic,
+    CloudFeedbackStatusItem, CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse,
+    CloudForgotPasswordRequest, CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse,
+    CloudPolicyRefreshResponse, CloudQrConfirmRequest, CloudQrCreateRequest,
+    CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest, CloudRegisterRequest,
+    CloudRemoteDeviceSignOutRequest, CloudResetPasswordRequest, CloudUpdateProfileRequest,
+    CloudUserProfileResponse, DEFAULT_OFFICIAL_CLOUD_URL, DEFAULT_REMOTE_CONTROL_CENTER_URL,
+    DEFAULT_VM_CONTROL_CENTER_URL, DeviceMeshLease, DeviceTrustMode, FeedbackScreenshotUpload,
     FeedbackSystemDiagnostics, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
     MeshNodeSummary, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, OfficialRelayNodeCert, OtaArtifactKind,
-    PublicChangelogEntry,
-    RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership, RelayNodeRttProbe, RelaySessionRequest,
-    RelaySessionTicket, RelayTransportCapabilities, SelfHostedPeerAnnounce, SelfHostedPeerSummary,
-    SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope, SignedClientOtaArtifact,
-    SignedCloudEndpointDirective, SignedRelayUpdateManifest, TransportPathKind,
-    account_hint_for_user, derive_peer_code, format_peer_code, hex_decode_vec, hex_encode,
-    hmac_sha256_hex, is_newer_semver, is_same_major_minor_patch, normalize_peer_code,
-    normalize_private_node_ws_url, parse_semver_triple, parse_version_quad, private_node_scope_id,
-    split_relay_substream_sid, validate_self_hosted_access_key, ws_to_http_base,
+    PublicChangelogEntry, PublicOAuthProviderBrief, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership,
+    RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket, RelayTransportCapabilities,
+    SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPeersResponse, SelfHostedRelayNode,
+    SignalEnvelope, SignedClientOtaArtifact, SignedCloudEndpointDirective,
+    SignedRelayUpdateManifest, TransportPathKind, account_hint_for_user, derive_peer_code,
+    format_peer_code, hex_decode_vec, hex_encode, hmac_sha256_hex, is_newer_semver,
+    is_same_major_minor_patch, normalize_peer_code, normalize_private_node_ws_url,
+    parse_semver_triple, parse_version_quad, private_node_scope_id,
+    resolve_control_center_origin_for_product, sha256_hex_str, split_relay_substream_sid,
+    validate_self_hosted_access_key, ws_to_http_base,
 };
 pub use crash::{
     AnonymousCrashReportRequest, AnonymousCrashReportResponse, CRASH_REPORT_API_PATH,
@@ -61,10 +64,12 @@ pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, p
 pub use wire::{
     AUDIO_CODEC_IMA_ADPCM_STEREO, AUDIO_CODEC_PCM16_LE, AUDIO_HEADER_LEN, AudioFrameHeader,
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES, DirtyRect,
+    HID_LOCK_FLAG_CAPS_ON, HID_LOCK_FLAG_CAPS_SYNC, HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC,
     INPUT_ACK_LEN, ImaAdpcmStereoEncoder, InputAckPacket, InputAckStatus, KrpInputPacket,
     MAX_TERM_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK,
     OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION,
-    OP_INPUT_POINTER_MOUSE, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL, OP_QOS_TELEMETRY,
+    OP_INPUT_POINTER_MOUSE, OP_INPUT_RELEASE_ALL, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL,
+    OP_QOS_TELEMETRY,
     OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_VIDEO_ACK, OP_VIDEO_FRAME,
     QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE,
     QOS_TELEMETRY_LEN, QosPipelineTelemetry, SessionLifecycleState, TERM_ACK_LEN,
@@ -811,10 +816,20 @@ pub enum KrpRpcRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trust_this_device: Option<bool>,
         /// Optional Ed25519-signed `DeviceMeshLease` issued by `KuKu Cloud` proving `account_user_id`
-        /// cryptographically (`verify_with_authority_pubkey`) so Official Node same-account sessions
-        /// connect seamlessly without permitting unsigned `account_user_id` spoofing.
+        /// cryptographically (`verify_with_authority_pubkey`) so same-account sessions connect seamlessly
+        /// across both Official and Self-Hosted nodes without permitting unsigned `account_user_id` spoofing.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account_lease: Option<Box<DeviceMeshLease>>,
+        /// Signals that the controller supports `KrpRpcMessage::AuthPending` + `SubmitAuth` simultaneous
+        /// credential & manual-consent negotiation during handshake.
+        #[serde(default)]
+        interactive_auth: bool,
+    },
+    /// Submits a transcript-bound dynamic security code or custom password while `AuthPending` is active.
+    SubmitAuth {
+        pin_channel_binding_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trust_this_device: Option<bool>,
     },
     ListTargets,
     StartTarget {
@@ -950,6 +965,12 @@ pub enum KrpRpcRequest {
     /// Enables/disables proactive remote clipboard push (`KrpRpcMessage::ClipboardData`) during streaming.
     SetAutoClipboard {
         enabled: bool,
+    },
+    /// Toggles whether the controlled host composites its OS cursor into captured video frames
+    /// (`false` in local-cursor absolute mode to avoid double cursors; `true` in locked/relative mouse mode).
+    SetCursorCapture {
+        target_id: String,
+        capture_cursor: bool,
     },
     /// Mobile-only command allowing an authenticated phone/tablet controller on the same account
     /// to remotely sign out a desktop computer's account (`Windows / macOS / Linux`).
@@ -1217,6 +1238,16 @@ pub enum KrpRpcMessage {
         /// zero-trust `trusted_controllers.json` whitelist.
         #[serde(default)]
         trusted_device_enrolled: bool,
+    },
+    /// Emitted when `Hello.interactive_auth == true` and the host requires non-same-account verification:
+    /// allows simultaneous manual `[同意]` on the host's top-right guard indicator AND PIN/password entry on the controller.
+    AuthPending {
+        host_id: String,
+        host_name: String,
+        request_id: String,
+        timeout_secs: u16,
+        credential_accepted: bool,
+        manual_approval_active: bool,
     },
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
