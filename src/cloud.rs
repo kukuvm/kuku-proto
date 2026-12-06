@@ -1142,6 +1142,24 @@ pub struct RelaySessionRequest {
     pub node_rtts: Vec<RelayNodeRttProbe>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_node_ids: Vec<String>,
+    /// When `true`, restricts relay scheduling strictly to `OfficialManaged` backbone nodes,
+    /// bypassing `CommunityContributed` nodes even if they have lower RTT.
+    #[serde(default, alias = "officialOnly")]
+    pub official_only: bool,
+}
+
+/// Client-attested transport byte counter receipt sent by Controller (`POST /v1/relay/client-receipt`)
+/// or Host (`SignalEnvelope::RelayTrafficReceipt`) so `KuKu Cloud` cross-checks untrusted community
+/// relay `RelayUsageSliceReport` claims without exposing any billing logic on clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayTrafficReceiptRequest {
+    pub session_id: String,
+    /// `"controller"` or `"host"`
+    pub role: String,
+    pub tx_bytes: u64,
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub closed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1442,6 +1460,16 @@ pub enum SignalEnvelope {
         target_device_id: String,
         #[serde(default)]
         reason: String,
+    },
+    /// Sent by a Host or Controller over `/v1/signal` to attest raw encrypted bytes sent/received
+    /// across a relay session, defeating byte-inflation attacks by untrusted community relay nodes.
+    RelayTrafficReceipt {
+        session_id: String,
+        role: String,
+        tx_bytes: u64,
+        rx_bytes: u64,
+        #[serde(default)]
+        closed: bool,
     },
     Error {
         code: String,
