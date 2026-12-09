@@ -44,6 +44,16 @@ pub const OP_TERM_RESIZE: u8 = 0x21;
 pub const OP_TERM_ACK: u8 = 0x22;
 /// Out-of-band priority terminal signal (`SIGINT`, `SIGTERM`, `SIGKILL`, `SIGTSTP`, `SIGHUP`).
 pub const OP_TERM_SIGNAL: u8 = 0x23;
+/// Bidirectional multiplexed E2EE TCP port-tunnel raw byte stream packet (`0x30`).
+pub const OP_TUNNEL_DATA: u8 = 0x30;
+/// Bidirectional per-stream sliding credit window grant packet (`0x31`).
+pub const OP_TUNNEL_ACK: u8 = 0x31;
+/// Bidirectional TCP port-tunnel stream half-close (`EOF`) or full reset (`RST`) packet (`0x32`).
+pub const OP_TUNNEL_CLOSE: u8 = 0x32;
+/// Flag bit in `TunnelClosePacket::flags` indicating graceful TCP write-half EOF (`shutdown(Write)`).
+pub const TUNNEL_CLOSE_FLAG_EOF: u8 = 0x01;
+/// Flag bit in `TunnelClosePacket::flags` indicating immediate bilateral stream teardown (`RST`).
+pub const TUNNEL_CLOSE_FLAG_RST: u8 = 0x02;
 /// Flag bit in `VideoFrameAck::flags` requesting an immediate keyframe (IDR / full frame).
 pub const VIDEO_ACK_FLAG_REQUEST_KEYFRAME: u8 = 0x01;
 /// Flag bit in `VideoFrameAck::flags` signaling UDP fragment loss observed by the receiver.
@@ -64,6 +74,11 @@ pub const TERM_ACK_LEN: usize = 15;
 pub const TERM_SIGNAL_LEN: usize = 4;
 pub const MAX_TERM_DATA_CHUNK: usize = 32 * 1024;
 pub const DEFAULT_TERM_WINDOW_BYTES: u32 = 256 * 1024;
+pub const TUNNEL_DATA_HEADER_LEN: usize = 5;
+pub const TUNNEL_ACK_LEN: usize = 9;
+pub const TUNNEL_CLOSE_LEN: usize = 6;
+pub const MAX_TUNNEL_DATA_CHUNK: usize = 32 * 1024;
+pub const DEFAULT_TUNNEL_WINDOW_BYTES: u32 = 512 * 1024;
 
 /// Explicit session health & negotiation lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -433,9 +448,10 @@ impl KrpInputPacket {
         };
         match opcode {
             OP_INPUT_MULTITOUCH => {
-                if rest.len() % 16 != 0 {
+                if rest.len() % 16 != 0 || rest.len() > 32 * 16 {
                     return Err(KrpError::InvalidWirePacket(
-                        "multitouch payload length is not a multiple of 16 bytes".into(),
+                        "multitouch payload length must be a multiple of 16 bytes (<= 32 slots)"
+                            .into(),
                     ));
                 }
                 let mut normalized = false;
@@ -982,6 +998,122 @@ impl TermSignalPacket {
     }
 }
 
+/// Encodes an `OP_TUNNEL_DATA` (`0x30`) multiplexed TCP stream frame:
+/// `[0x30, stream_id_u32_le(4B), raw_bytes...]`.
+pub fn encode_tunnel_data(stream_id: u32, raw_bytes: &[u8]) -> Vec<u8> {
+    let capped = &raw_bytes[..raw_bytes.len().min(MAX_TUNNEL_DATA_CHUNK)];
+    let mut out = Vec::with_capacity(TUNNEL_DATA_HEADER_LEN + capped.len());
+    out.push(OP_TUNNEL_DATA);
+    out.extend_from_slice(&stream_id.to_le_bytes());
+    out.extend_from_slice(capped);
+    out
+}
+
+/// Decodes `(stream_id, raw_bytes)` from an `OP_TUNNEL_DATA` (`0x30`) frame without copying.
+pub fn decode_tunnel_data(packet: &[u8]) -> Result<(u32, &[u8]), KrpError> {
+    if packet.len() < TUNNEL_DATA_HEADER_LEN || packet[0] != OP_TUNNEL_DATA {
+        return Err(KrpError::InvalidWirePacket(
+            "invalid tcp tunnel data frame".into(),
+        ));
+    }
+    let stream_id = u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]);
+    let body = &packet[TUNNEL_DATA_HEADER_LEN..];
+    if body.len() > MAX_TUNNEL_DATA_CHUNK {
+        return Err(KrpError::InvalidWirePacket(
+            "tcp tunnel data chunk exceeds 32 KiB limit".into(),
+        ));
+    }
+    Ok((stream_id, body))
+}
+
+/// 9-byte bidirectional credit grant packet for multiplexed TCP port forwarding (`OP_TUNNEL_ACK = 0x31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelAckPacket {
+    pub stream_id: u32,
+    /// Incremental byte credit granted to the peer after local TCP socket flush (`> 0`).
+    pub credit_bytes: u32,
+}
+
+impl TunnelAckPacket {
+    pub fn encode(&self) -> [u8; TUNNEL_ACK_LEN] {
+        let mut out = [0u8; TUNNEL_ACK_LEN];
+        out[0] = OP_TUNNEL_ACK;
+        out[1..5].copy_from_slice(&self.stream_id.to_le_bytes());
+        out[5..9].copy_from_slice(&self.credit_bytes.to_le_bytes());
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < TUNNEL_ACK_LEN || packet[0] != OP_TUNNEL_ACK {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid tcp tunnel credit ack packet".into(),
+            ));
+        }
+        Ok(Self {
+            stream_id: u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]),
+            credit_bytes: u32::from_le_bytes([packet[5], packet[6], packet[7], packet[8]]),
+        })
+    }
+}
+
+/// 6-byte TCP stream close / half-close packet (`OP_TUNNEL_CLOSE = 0x32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelClosePacket {
+    pub stream_id: u32,
+    pub flags: u8,
+}
+
+impl TunnelClosePacket {
+    pub fn eof(stream_id: u32) -> Self {
+        Self {
+            stream_id,
+            flags: TUNNEL_CLOSE_FLAG_EOF,
+        }
+    }
+
+    pub fn reset(stream_id: u32) -> Self {
+        Self {
+            stream_id,
+            flags: TUNNEL_CLOSE_FLAG_RST,
+        }
+    }
+
+    pub fn is_eof(&self) -> bool {
+        (self.flags & TUNNEL_CLOSE_FLAG_EOF) != 0
+    }
+
+    pub fn is_reset(&self) -> bool {
+        (self.flags & TUNNEL_CLOSE_FLAG_RST) != 0
+    }
+
+    pub fn encode(&self) -> [u8; TUNNEL_CLOSE_LEN] {
+        let mut out = [0u8; TUNNEL_CLOSE_LEN];
+        out[0] = OP_TUNNEL_CLOSE;
+        out[1..5].copy_from_slice(&self.stream_id.to_le_bytes());
+        out[5] = self.flags;
+        out
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < TUNNEL_CLOSE_LEN || packet[0] != OP_TUNNEL_CLOSE {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid tcp tunnel close packet".into(),
+            ));
+        }
+        let flags = packet[5];
+        let known_flags = TUNNEL_CLOSE_FLAG_EOF | TUNNEL_CLOSE_FLAG_RST;
+        if flags == 0 || (flags & !known_flags) != 0 {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid tcp tunnel close flags".into(),
+            ));
+        }
+        Ok(Self {
+            stream_id: u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]),
+            flags,
+        })
+    }
+}
+
 #[cfg(test)]
 mod telemetry_tests {
     use super::*;
@@ -1055,6 +1187,32 @@ mod telemetry_tests {
             signal: TermSignalCode::from_name("SIGINT").unwrap(),
         };
         assert_eq!(TermSignalPacket::decode(&tsig.encode()).unwrap(), tsig);
+    }
+
+    #[test]
+    fn tcp_tunnel_wire_frames_roundtrip_exact_bytes() {
+        let payload = b"SSH-2.0-OpenSSH_9.6\r\n";
+        let frame = encode_tunnel_data(42_001, payload);
+        let (sid, body) = decode_tunnel_data(&frame).unwrap();
+        assert_eq!(sid, 42_001);
+        assert_eq!(body, payload);
+
+        let ack = TunnelAckPacket {
+            stream_id: 42_001,
+            credit_bytes: DEFAULT_TUNNEL_WINDOW_BYTES,
+        };
+        assert_eq!(TunnelAckPacket::decode(&ack.encode()).unwrap(), ack);
+
+        let eof_pkt = TunnelClosePacket::eof(42_001);
+        let dec_eof = TunnelClosePacket::decode(&eof_pkt.encode()).unwrap();
+        assert_eq!(dec_eof, eof_pkt);
+        assert!(dec_eof.is_eof());
+        assert!(!dec_eof.is_reset());
+
+        let rst_pkt = TunnelClosePacket::reset(42_001);
+        let dec_rst = TunnelClosePacket::decode(&rst_pkt.encode()).unwrap();
+        assert_eq!(dec_rst, rst_pkt);
+        assert!(dec_rst.is_reset());
     }
 
     #[test]
