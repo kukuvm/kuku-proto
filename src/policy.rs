@@ -139,7 +139,7 @@ impl EntitlementPolicy {
             max_bound_nodes: 20,
             max_concurrent_streams: 8,
             max_lan_fps: 144,
-            max_wan_height_px: 1440,
+            max_wan_height_px: 2160,
             max_wan_fps: 144,
             max_stream_bitrate_kbps: 100_000,
             relay_rate_limit_kbps: 100_000,
@@ -431,12 +431,12 @@ impl DynamicNetworkProfile {
         out.wan_max_height_px = if out.wan_max_height_px == 0 {
             0
         } else {
-            out.wan_max_height_px.clamp(540, 2160)
+            out.wan_max_height_px.clamp(720, 2160)
         };
         out.relay_max_height_px = if out.relay_max_height_px == 0 {
             0
         } else {
-            out.relay_max_height_px.clamp(540, 2160)
+            out.relay_max_height_px.clamp(720, 2160)
         };
         out.multi_viewer_fps_cap = out.multi_viewer_fps_cap.clamp(15, 144);
         out.preferred_cloud_base_url = out

@@ -1146,6 +1146,11 @@ pub struct RelaySessionRequest {
     /// bypassing `CommunityContributed` nodes even if they have lower RTT.
     #[serde(default, alias = "officialOnly")]
     pub official_only: bool,
+    /// When `true` (e.g. `https://web-remote.kukuvm.com` browser controller), restricts relay
+    /// scheduling strictly to `wss://` TLS-terminated nodes and falls back to the built-in Cloud
+    /// WSS relay rather than plain `ws://` endpoints blocked by browser Mixed Content policy.
+    #[serde(default, alias = "requireWss")]
+    pub require_wss: bool,
 }
 
 /// Client-attested transport byte counter receipt sent by Controller (`POST /v1/relay/client-receipt`)
@@ -1248,6 +1253,53 @@ pub struct CloudQrStatusResponse {
     pub idle_timeout_mins: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<CloudLoginResponse>,
+}
+
+/// Request sent by an already signed-in KuKu Remote client (`+ Add Device -> One-Click Linux Setup`)
+/// to mint a short-lived, single-use device enrollment token (`kkenr_<hex>`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDeviceEnrollCreateRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u32>,
+    #[serde(default)]
+    pub allow_mcp: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDeviceEnrollCreateResponse {
+    pub enroll_token: String,
+    pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(default)]
+    pub allow_mcp: bool,
+}
+
+/// Redeemed once by `kuku-remote-agent enroll --token <kkenr_...>` (or `install.sh --token <kkenr_...>`)
+/// to register its locally-generated Ed25519 host identity into the owner's account mesh without
+/// typing passwords or scanning a QR code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDeviceEnrollRedeemRequest {
+    pub enroll_token: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub os_platform: String,
+    pub node_kind: RemoteNodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apk_flavor: Option<AndroidApkFlavor>,
+    #[serde(default)]
+    pub public_key_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudDeviceEnrollRedeemResponse {
+    pub login: CloudLoginResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_name: Option<String>,
+    #[serde(default)]
+    pub allow_mcp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
