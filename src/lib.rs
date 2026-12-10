@@ -9,6 +9,7 @@
 pub mod cloud;
 pub mod crash;
 pub mod diag;
+pub mod key_chord;
 pub mod policy;
 pub mod url;
 pub mod wire;
@@ -20,6 +21,8 @@ pub use cloud::{
     CLOUD_DEFAULT_HTTP_PORT, CLOUD_LEASE_TTL_MS, ClientOtaManifestResponse,
     CloudAppSsoPollRequest, CloudAppSsoPollResponse, CloudAppSsoStartRequest,
     CloudAppSsoStartResponse, CloudChangePasswordRequest, CloudDeleteAccountRequest,
+    CloudDeviceEnrollCreateRequest, CloudDeviceEnrollCreateResponse,
+    CloudDeviceEnrollRedeemRequest, CloudDeviceEnrollRedeemResponse,
     CloudFeedbackLookupRequest, CloudFeedbackLookupTicket, CloudFeedbackReplyPublic,
     CloudFeedbackStatusItem, CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse,
     CloudForgotPasswordRequest, CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse,
@@ -56,6 +59,11 @@ pub use diag::{
     get_diagnostic_log_snapshot, init_diagnostic_logger, record_diag, scrub_diagnostic_local_text,
     scrub_diagnostic_upload_text,
 };
+pub use key_chord::{
+    HID_MOD_LALT, HID_MOD_LCTRL, HID_MOD_LMETA, HID_MOD_LSHIFT, HID_MOD_RALT, HID_MOD_RCTRL,
+    HID_MOD_RMETA, HID_MOD_RSHIFT, ParsedKeyAction, parse_base_hid_key, parse_key_chord,
+    parse_modifier_bit,
+};
 pub use policy::{
     DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_BASE_SEMVER, KUKU_APP_DISPLAY_VERSION,
     KUKU_REMOTE_IPC_ABI, active_ota_ui_version, app_display_version, native_build_version,
@@ -64,21 +72,27 @@ pub use policy::{
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
     AUDIO_CODEC_IMA_ADPCM_STEREO, AUDIO_CODEC_PCM16_LE, AUDIO_HEADER_LEN, AudioFrameHeader,
-    CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES, DirtyRect,
+    CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
+    DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect,
     HID_LOCK_FLAG_CAPS_ON, HID_LOCK_FLAG_CAPS_SYNC, HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC,
     INPUT_ACK_LEN, ImaAdpcmStereoEncoder, InputAckPacket, InputAckStatus, KrpInputPacket,
-    MAX_TERM_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK,
+    MAX_TERM_DATA_CHUNK, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME,
+    OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK,
     OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION,
     OP_INPUT_POINTER_MOUSE, OP_INPUT_RELEASE_ALL, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL,
     OP_QOS_TELEMETRY,
-    OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_VIDEO_ACK, OP_VIDEO_FRAME,
+    OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_TUNNEL_ACK, OP_TUNNEL_CLOSE,
+    OP_TUNNEL_DATA, OP_VIDEO_ACK, OP_VIDEO_FRAME,
     QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE,
     QOS_TELEMETRY_LEN, QosPipelineTelemetry, SessionLifecycleState, TERM_ACK_LEN,
-    TERM_DATA_HEADER_LEN, TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TermAckPacket, TermResizePacket,
-    TermSignalCode, TermSignalPacket, VIDEO_ACK_EXT_LEN, VIDEO_ACK_FLAG_FEC_RECOVERED,
+    TERM_DATA_HEADER_LEN, TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TUNNEL_ACK_LEN,
+    TUNNEL_CLOSE_FLAG_EOF, TUNNEL_CLOSE_FLAG_RST, TUNNEL_CLOSE_LEN, TUNNEL_DATA_HEADER_LEN,
+    TermAckPacket, TermResizePacket,
+    TermSignalCode, TermSignalPacket, TunnelAckPacket, TunnelClosePacket, VIDEO_ACK_EXT_LEN,
+    VIDEO_ACK_FLAG_FEC_RECOVERED,
     VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN, VIDEO_HEADER_LEN,
     VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_audio_frame_to_interleaved_i16,
-    decode_term_data, encode_term_data,
+    decode_term_data, decode_tunnel_data, encode_term_data, encode_tunnel_data,
 };
 
 pub const KRP_PROTOCOL_VERSION: u32 = 1;
@@ -218,6 +232,22 @@ pub struct DesktopTargetCapabilities {
     pub supports_virtual_display: bool,
 }
 
+/// OS-resolved user directory paths advertised by a controlled host (`SHGetKnownFolderPath` on Windows,
+/// XDG / `$HOME` on macOS & Linux) so MCP agents and CLI callers never guess redirected `Desktop` / `Downloads` paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownUserPaths {
+    pub home: String,
+    pub desktop: String,
+    pub downloads: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub documents: Option<String>,
+    pub temp: String,
+}
+
+fn default_tcp_tunnel_scope() -> String {
+    "disabled".to_owned()
+}
+
 /// Remote PTY terminal & fast command execution capabilities (`docs/11` §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalTargetCapabilities {
@@ -236,6 +266,15 @@ pub struct TerminalTargetCapabilities {
     pub mux_version: Option<String>,
     #[serde(default)]
     pub supports_local_co_view: bool,
+    /// Whether multiplexed E2EE TCP port-forwarding (`OpenTcpTunnel` + `0x30..=0x32`) is supported.
+    #[serde(default)]
+    pub supports_tcp_tunnel: bool,
+    /// Host TCP forwarding scope: `"routable"` | `"loopback_only"` | `"disabled"`.
+    #[serde(default = "default_tcp_tunnel_scope")]
+    pub tcp_tunnel_scope: String,
+    /// Real OS-resolved user directories (`SHGetKnownFolderPath` on Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_paths: Option<KnownUserPaths>,
 }
 
 impl TerminalTargetCapabilities {
@@ -271,6 +310,13 @@ impl TerminalTargetCapabilities {
                 false,
             ),
         };
+        let supports_tcp_tunnel = matches!(
+            kind,
+            RemoteNodeKind::WindowsDesktop
+                | RemoteNodeKind::MacOsDesktop
+                | RemoteNodeKind::LinuxDesktop
+                | RemoteNodeKind::LinuxServer
+        );
         Self {
             pty_backend,
             available_shells,
@@ -282,6 +328,13 @@ impl TerminalTargetCapabilities {
             mux_available: false,
             mux_version: None,
             supports_local_co_view,
+            supports_tcp_tunnel,
+            tcp_tunnel_scope: if supports_tcp_tunnel {
+                "routable".to_owned()
+            } else {
+                "disabled".to_owned()
+            },
+            known_paths: None,
         }
     }
 }
@@ -686,18 +739,24 @@ pub struct LanDiscoveryBeacon {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamQualityPreset {
-    /// Adaptive closed-loop QoS (RustDesk-style goodput + RTT queueing equilibrium).
+    /// Adaptive closed-loop QoS (goodput + RTT queueing equilibrium, >= 720p floor).
     #[default]
     Auto,
-    /// Original / 1080p+ crisp text & desktop detail.
+    /// Lossless-grade 1:1 native pixel resolution ("原画": zero spatial downscaling, QP 10..22, 32..60 Mbps).
+    #[serde(alias = "lossless", alias = "native")]
+    Original,
+    /// Ultra HD (`2K 1440p` / `4K 2160p` when paired with `max_height_px`).
+    #[serde(alias = "p2k", alias = "p4k")]
     Ultra,
-    /// Balanced clarity & latency (up to 1080p / medium bitrate).
+    /// Full HD (`1080p`).
+    #[serde(alias = "p1080")]
     Balanced,
-    /// Smooth low-latency mode (540p–720p / ~1.0 Mbps).
+    /// HD (`720p` minimum clarity floor).
+    #[serde(alias = "p720")]
     Smooth,
-    /// Low-bandwidth fast mode for weak 4G / cross-carrier relay (480p / ~450 Kbps).
+    /// Legacy compatibility alias (floored at >= 720p on host).
     Low,
-    /// Extreme data-saver survival mode for congested/slow networks (360p / ~180–280 Kbps).
+    /// Legacy compatibility alias (floored at >= 720p on host).
     UltraLow,
 }
 
@@ -878,6 +937,8 @@ pub enum KrpRpcRequest {
         transfer_kind: Option<String>,
         #[serde(default)]
         dest_dir: Option<String>,
+        #[serde(default)]
+        mcp_origin: bool,
     },
     UploadPackageChunk {
         upload_id: String,
@@ -891,19 +952,33 @@ pub enum KrpRpcRequest {
         target_id: String,
         #[serde(default)]
         path: Option<String>,
+        #[serde(default)]
+        mcp_origin: bool,
     },
     CreateDir {
         target_id: String,
         path: String,
+        #[serde(default)]
+        mcp_origin: bool,
     },
     DeleteFile {
         target_id: String,
         path: String,
+        #[serde(default)]
+        mcp_origin: bool,
+    },
+    StatFile {
+        target_id: String,
+        path: String,
+        #[serde(default)]
+        mcp_origin: bool,
     },
     DownloadFileInit {
         transfer_id: String,
         target_id: String,
         remote_path: String,
+        #[serde(default)]
+        mcp_origin: bool,
     },
     DownloadFileChunk {
         transfer_id: String,
@@ -957,6 +1032,11 @@ pub enum KrpRpcRequest {
         max_height_px: Option<u32>,
         #[serde(default)]
         bitrate_kbps: Option<u32>,
+        /// When `Some(true)`, enables closed-loop dynamic FPS balancing (`1..=max_fps`) even when
+        /// spatial resolution is pinned to `720P` / `1080P` / `2K` / `4K`; when `Some(false)`,
+        /// locks stream cadence to the user's chosen `max_fps`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dynamic_fps: Option<bool>,
     },
     /// Dispatches an OS-level shortcut combo (e.g. `alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`).
     SendKeyCombo {
@@ -1072,11 +1152,15 @@ pub enum KrpRpcRequest {
         #[serde(default)]
         force_kill: bool,
     },
-    /// Stateless login-shell command execution fast-path for AI MCP (`kuku_exec_command`, `docs/11` §5.3 & §10.1).
+    /// Stateless login-shell or direct-argv command execution fast-path for AI MCP & `kuku remote exec` (`docs/11` §5.3 & §10.1).
     ExecCommand {
         req_tag: String,
         target_id: String,
         command: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdin: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shell: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1101,6 +1185,8 @@ pub enum KrpRpcRequest {
         remote_loopback_port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ttl_secs: Option<u32>,
+        #[serde(default)]
+        mcp_origin: bool,
     },
     /// Forwards HTTP callback request/body bytes into an active loopback tunnel.
     LoopbackTunnelWrite {
@@ -1112,6 +1198,16 @@ pub enum KrpRpcRequest {
     /// Closes an active loopback callback tunnel.
     CloseLoopbackTunnel {
         tunnel_id: String,
+    },
+    /// Opens a multiplexed credit-flow-controlled E2EE TCP stream (`0x30..=0x32`) to `<remote_host>:<remote_port>`
+    /// through the controlled host (subject to host `tcp_tunnel_scope` and SSRF guardrails).
+    OpenTcpTunnel {
+        stream_id: u32,
+        target_id: String,
+        remote_host: String,
+        remote_port: u16,
+        #[serde(default)]
+        mcp_origin: bool,
     },
 }
 
@@ -1404,6 +1500,17 @@ pub enum KrpRpcMessage {
     LoopbackTunnelClosed {
         tunnel_id: String,
         reason: String,
+    },
+    FileStat {
+        target_id: String,
+        exists: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<RemoteFileEntry>,
+    },
+    TcpTunnelOpened {
+        stream_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_addr: Option<String>,
     },
     SessionKicked {
         reason_code: String,
@@ -1711,6 +1818,7 @@ mod tests {
         let list_req = KrpRpcRequest::ListFiles {
             target_id: "vm-1".into(),
             path: Some("/sdcard/Download".into()),
+            mcp_origin: false,
         };
         let list_json = serde_json::to_string(&list_req).unwrap();
         assert!(list_json.contains("list_files"));
@@ -1813,5 +1921,17 @@ mod tests {
             validate_strong_security_pin("KuKu#94Safe!").unwrap(),
             "KuKu#94Safe!"
         );
+    }
+
+    #[test]
+    fn stream_quality_preset_original_serde_roundtrip_and_aliases() {
+        assert_eq!(
+            serde_json::to_string(&StreamQualityPreset::Original).unwrap(),
+            "\"original\""
+        );
+        for raw in ["\"original\"", "\"lossless\"", "\"native\""] {
+            let parsed: StreamQualityPreset = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, StreamQualityPreset::Original);
+        }
     }
 }

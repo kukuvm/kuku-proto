@@ -7,7 +7,7 @@ license = "Apache-2.0"
 authors = ["KuKuVM Contributors"]
 repository = "https://github.com/kukuvm/kuku-proto"
 homepage = "https://remote.kukuvm.com"
-description = "KuKu Remote Protocol (KRP v1): dynamic EntitlementPolicy, target capabilities, wire codecs, and URI launch contracts"
+description = "KuKu Remote Protocol (KRP v1): binary real-time wire codecs, capability negotiation, and mesh DTOs"
 
 [dependencies]
 chrono = { version = "0.4", features = ["serde"] }
