@@ -101,6 +101,13 @@ pub const DEFAULT_DISCOVERY_UDP_PORT: u16 = 17588;
 pub const APK_UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 pub const APK_UPLOAD_CHUNK_SIZE: usize = APK_UPLOAD_CHUNK_BYTES;
 
+/// Controller capability bit advertised in [`KrpRpcRequest::Hello::hello_flags`] indicating it can
+/// hold the last video frame and seamlessly reconnect during `HostUpdatingHandoff`.
+pub const KRP_HELLO_FLAG_SUPPORTS_HANDOFF: u32 = 1 << 0;
+/// Handshake flow bit indicating [`KrpRpcRequest::Hello::handoff_token`] should be verified for
+/// zero-prompt in-session update resume (`v0.1.8.0071+`).
+pub const KRP_HELLO_FLAG_HANDOFF_RESUME: u32 = 1 << 1;
+
 #[derive(Debug, Error)]
 pub enum KrpError {
     #[error("invalid KRP wire packet: {0}")]
@@ -884,6 +891,12 @@ pub enum KrpRpcRequest {
         /// credential & manual-consent negotiation during handshake.
         #[serde(default)]
         interactive_auth: bool,
+        /// Optional controller capability & handoff flags (`KRP_HELLO_FLAG_*`).
+        #[serde(default)]
+        hello_flags: u32,
+        /// Short-lived (15s TTL) single-use session handoff token issued in [`KrpRpcMessage::HostUpdatingHandoff`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff_token: Option<String>,
     },
     /// Submits a transcript-bound dynamic security code or custom password while `AuthPending` is active.
     SubmitAuth {
@@ -1209,6 +1222,15 @@ pub enum KrpRpcRequest {
         #[serde(default)]
         mcp_origin: bool,
     },
+    /// Queries whether a newer OTA or installer update is available for the controlled host.
+    CheckRemoteSelfUpdate,
+    /// Triggers an in-session remote host update (`ui_hot` 0ms / `core_silent` <= 1.5s handoff).
+    TriggerRemoteSelfUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_version: Option<String>,
+        #[serde(default = "default_persistent_true")]
+        allow_restart: bool,
+    },
 }
 
 fn default_persistent_true() -> bool {
@@ -1335,6 +1357,12 @@ pub enum KrpRpcMessage {
         /// zero-trust `trusted_controllers.json` whitelist.
         #[serde(default)]
         trusted_device_enrolled: bool,
+        /// Current host application build version (`X.Y.Z.BBBB`), if available.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_app_version: Option<String>,
+        /// Whether this host supports in-session remote OTA check/trigger (`CheckRemoteSelfUpdate` / `TriggerRemoteSelfUpdate`).
+        #[serde(default)]
+        supports_remote_ota: bool,
     },
     /// Emitted when `Hello.interactive_auth == true` and the host requires non-same-account verification:
     /// allows simultaneous manual `[同意]` on the host's top-right guard indicator AND PIN/password entry on the controller.
@@ -1519,6 +1547,35 @@ pub enum KrpRpcMessage {
     SessionKicked {
         reason_code: String,
         message: String,
+    },
+    /// Structured status/result for `CheckRemoteSelfUpdate` or `TriggerRemoteSelfUpdate`.
+    RemoteSelfUpdateStatus {
+        current_version: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest_version: Option<String>,
+        /// `"none" | "ui_hot" | "core_silent" | "full_installer"`
+        update_mode: String,
+        /// `"idle" | "available" | "checking" | "downloading" | "verifying" | "applying" | "handoff_ready" | "applied" | "failed"`
+        stage: String,
+        #[serde(default)]
+        percent: u8,
+        #[serde(default)]
+        file_size_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        changelog: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    /// Unsolicited notification broadcast right before the controlled host restarts for OTA, issuing
+    /// a 15-second single-use handoff lease so controllers enter Hold Mode without PIN re-entry.
+    HostUpdatingHandoff {
+        new_version: String,
+        estimated_handoff_ms: u32,
+        handoff_token: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        preferred_endpoints: Vec<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        monitor_id: String,
     },
     Error {
         code: String,
@@ -1936,6 +1993,53 @@ mod tests {
         for raw in ["\"original\"", "\"lossless\"", "\"native\""] {
             let parsed: StreamQualityPreset = serde_json::from_str(raw).unwrap();
             assert_eq!(parsed, StreamQualityPreset::Original);
+        }
+    }
+
+    #[test]
+    fn handoff_hello_welcome_and_update_events_keep_v1_backward_compat() {
+        let legacy_hello = serde_json::json!({
+            "method": "hello",
+            "params": {
+                "client_id": "ctrl-1",
+                "client_name": "Mac",
+                "client_platform": "macos",
+                "security_pin": null,
+                "account_token": null
+            }
+        });
+        let parsed_hello: KrpRpcRequest = serde_json::from_value(legacy_hello).unwrap();
+        match parsed_hello {
+            KrpRpcRequest::Hello {
+                hello_flags,
+                handoff_token,
+                ..
+            } => {
+                assert_eq!(hello_flags, 0);
+                assert!(handoff_token.is_none());
+            }
+            _ => panic!("expected Hello"),
+        }
+
+        let handoff = KrpRpcMessage::HostUpdatingHandoff {
+            new_version: "0.1.8.0071".into(),
+            estimated_handoff_ms: 1200,
+            handoff_token: "tok-123".into(),
+            preferred_endpoints: vec!["127.0.0.1:17582".into()],
+            monitor_id: "display-main".into(),
+        };
+        let encoded = serde_json::to_string(&handoff).unwrap();
+        let decoded: KrpRpcMessage = serde_json::from_str(&encoded).unwrap();
+        match decoded {
+            KrpRpcMessage::HostUpdatingHandoff {
+                new_version,
+                handoff_token,
+                ..
+            } => {
+                assert_eq!(new_version, "0.1.8.0071");
+                assert_eq!(handoff_token, "tok-123");
+            }
+            _ => panic!("expected HostUpdatingHandoff"),
         }
     }
 }
