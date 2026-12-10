@@ -60,17 +60,15 @@ impl RemoteAppLaunchUri {
                 return None;
             }
             q
-        } else if let Some(rest) = raw
-            .strip_prefix("https://remote.kukuvm.com/")
-            .or_else(|| raw.strip_prefix("http://remote.kukuvm.com/"))
-        {
+        } else {
+            let rest = raw
+                .strip_prefix("https://remote.kukuvm.com/")
+                .or_else(|| raw.strip_prefix("http://remote.kukuvm.com/"))?;
             let (route, q) = rest.split_once('?')?;
             if route.trim_end_matches('/') != "launch" {
                 return None;
             }
             q
-        } else {
-            return None;
         };
 
         let mut host = None;
