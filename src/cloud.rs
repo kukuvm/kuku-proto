@@ -345,7 +345,7 @@ impl SignedCloudEndpointDirective {
             .filter(|u| !u.is_empty())
             .collect();
         format!(
-            "KuKu Cloud-endpoint-v1:{primary}:{}:{}:{}",
+            "kuku-cloud-endpoint-v1:{primary}:{}:{}:{}",
             fallbacks.join(","),
             self.issued_at_ms,
             self.expires_at_ms,
@@ -1305,12 +1305,22 @@ pub struct PublicOAuthProviderBrief {
     pub display_name: String,
     #[serde(default)]
     pub icon_url: String,
+    /// Owning Control Center scope (`"kuku_remote"` | `"kukuvm"`) holding the IdP app & callback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_scope: Option<String>,
+    /// `true` when inherited from the sibling Control Center via cross-scope OAuth sharing.
+    #[serde(default)]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudAppSsoStartRequest {
     /// `"kuku-remote"` (`control-remote.kukuvm.com`) | `"kukuvm"` (`control.kukuvm.com`)
     pub product: String,
+    /// Optional target Control Center scope (`"kuku_remote"` | `"kukuvm"`) to handle browser consent.
+    /// Defaults to `product`'s native Control Center when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_scope: Option<String>,
     /// Lowercase 64-char SHA-256 hex digest of the client's 256-bit `code_verifier`.
     pub code_challenge_sha256: String,
     pub device_id: String,
@@ -1383,7 +1393,10 @@ pub fn resolve_control_center_origin_for_product(
             return clean.to_owned();
         }
     }
-    if product.trim().eq_ignore_ascii_case("kukuvm") {
+    if matches!(
+        product.trim().to_ascii_lowercase().as_str(),
+        "kukuvm" | "kuku_vm" | "vm"
+    ) {
         DEFAULT_VM_CONTROL_CENTER_URL.to_owned()
     } else {
         DEFAULT_REMOTE_CONTROL_CENTER_URL.to_owned()
