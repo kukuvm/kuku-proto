@@ -1349,6 +1349,10 @@ pub enum KrpRpcMessage {
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
     },
+    HostIdentityUpdated {
+        host_id: String,
+        host_name: String,
+    },
     AppsList {
         target_id: String,
         apps: Vec<RemoteAppEntry>,
