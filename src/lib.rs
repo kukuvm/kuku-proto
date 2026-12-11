@@ -35,7 +35,7 @@ pub use cloud::{
     MeshNodeSummary, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, OfficialRelayNodeCert, OtaArtifactKind,
     PublicChangelogEntry, PublicOAuthProviderBrief, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership,
     RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket, RelayTrafficReceiptRequest,
-    RelayTransportCapabilities,
+    RelayTransportCapabilities, relay_ws_to_http_tunnel_url,
     SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPeersResponse,
     SelfHostedPunchRequest, SelfHostedPunchResponse, SelfHostedRelayNode,
     SelfHostedSignalEnvelope, SignalEnvelope, SignedClientOtaArtifact,
@@ -243,6 +243,8 @@ pub struct DesktopTargetCapabilities {
     pub supports_hide_host_cursor: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub virtual_display_ready: Option<bool>,
+    #[serde(default)]
+    pub supports_power_control: bool,
 }
 
 /// OS-resolved user directory paths advertised by a controlled host (`SHGetKnownFolderPath` on Windows,
@@ -562,6 +564,12 @@ impl TargetCapabilities {
                 ),
                 virtual_display_ready: matches!(kind, RemoteNodeKind::MacOsDesktop)
                     .then_some(true),
+                supports_power_control: matches!(
+                    kind,
+                    RemoteNodeKind::WindowsDesktop
+                        | RemoteNodeKind::MacOsDesktop
+                        | RemoteNodeKind::LinuxDesktop
+                ),
             }),
             terminal: Some(TerminalTargetCapabilities::for_node_kind(kind, "user_home")),
             mcp: Some(McpTargetCapabilities {
@@ -689,6 +697,7 @@ impl TargetCapabilities {
                 supports_virtual_display: false,
                 supports_hide_host_cursor: false,
                 virtual_display_ready: None,
+                supports_power_control: false,
             }),
             terminal: None,
             mcp: None,
@@ -1081,6 +1090,12 @@ pub enum KrpRpcRequest {
         target_id: String,
         combo: String,
     },
+    /// Capability-gated host power action (`"reboot"` | `"shutdown"`).
+    /// Enforces same-account default authorization and blocks external guest assist unless explicitly permitted.
+    HostPowerControl {
+        target_id: String,
+        action: String,
+    },
     /// Enables/disables proactive remote clipboard push (`KrpRpcMessage::ClipboardData`) during streaming.
     SetAutoClipboard {
         enabled: bool,
@@ -1326,6 +1341,12 @@ pub struct RemoteSystemTelemetry {
     pub active_terminals: u32,
     #[serde(default)]
     pub screen_locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_rx_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_tx_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1814,14 +1835,20 @@ mod tests {
             session_id: "sess-42".into(),
             target_device_id: "dev-mac-1".into(),
             relay_ws_url: "ws://127.0.0.1:17680/v1/relay/sess-42".into(),
+            relay_https_url: relay_ws_to_http_tunnel_url("wss://relay-hk.kukuvm.com:17690/v1/relay/sess-42"),
             controller_token: "ctrl".into(),
             host_token: "host".into(),
             policy: EntitlementPolicy::narrowed_standard_free(),
             created_at_ms: 1_000,
             relay_node_id: Some("hk-edge-1".into()),
             official_verified: true,
+            max_parallel_lanes: Some(4),
             standby_candidates: Vec::new(),
         };
+        assert_eq!(
+            ticket.relay_https_url.as_deref(),
+            Some("https://relay-hk.kukuvm.com:17690/v1/relay-http/sess-42")
+        );
         assert_eq!(
             ticket.controller_ws_url(),
             "ws://127.0.0.1:17680/v1/relay/sess-42?role=controller&token=ctrl"
@@ -2123,5 +2150,47 @@ mod tests {
         assert!(serde_json::to_string(&stage_req)
             .unwrap()
             .contains("stage_clipboard_files"));
+    }
+
+    #[test]
+    fn legacy_capabilities_telemetry_and_profile_deserialize_without_new_optional_fields() {
+        let legacy_caps: DesktopTargetCapabilities = serde_json::from_value(serde_json::json!({
+            "monitor_count": 2,
+            "supports_session_lock": true,
+            "supports_uac_elevation": true
+        }))
+        .unwrap();
+        assert!(!legacy_caps.supports_power_control);
+
+        let new_caps = TargetCapabilities::for_desktop_host(RemoteNodeKind::WindowsDesktop, 1, 144);
+        assert!(new_caps.desktop.as_ref().unwrap().supports_power_control);
+
+        let legacy_telemetry: RemoteSystemTelemetry = serde_json::from_value(serde_json::json!({
+            "os_name": "Windows",
+            "arch": "x86_64",
+            "hostname": "DESKTOP-TD9C70D",
+            "uptime_secs": 3600,
+            "cpu_cores": 16,
+            "cpu_usage_pct": 12.0,
+            "mem_total_bytes": 17179869184u64,
+            "mem_used_bytes": 8246337208u64,
+            "disk_total_bytes": 214748364800u64,
+            "disk_free_bytes": 81604378624u64,
+            "active_terminals": 0
+        }))
+        .unwrap();
+        assert_eq!(legacy_telemetry.net_rx_bps, None);
+        assert_eq!(legacy_telemetry.net_tx_bps, None);
+        assert_eq!(legacy_telemetry.disk_label, None);
+
+        let legacy_profile: CloudUserProfileResponse = serde_json::from_value(serde_json::json!({
+            "user_id": "usr_1",
+            "email": "u@example.com",
+            "display_name": "KuKu",
+            "avatar": "",
+            "updated_at_ms": 100
+        }))
+        .unwrap();
+        assert_eq!(legacy_profile.client_prefs_json, None);
     }
 }

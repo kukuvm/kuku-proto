@@ -437,6 +437,10 @@ pub struct RelayTransportCapabilities {
     pub supports_udp_fast: bool,
     pub supports_diag_speedtest: bool,
     pub socket_buf_mb: u32,
+    #[serde(default)]
+    pub supports_http_tunnel: bool,
+    #[serde(default)]
+    pub tls_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_session_kbps: Option<u32>,
 }
@@ -450,6 +454,8 @@ impl Default for RelayTransportCapabilities {
             supports_udp_fast: true,
             supports_diag_speedtest: true,
             socket_buf_mb: 8,
+            supports_http_tunnel: true,
+            tls_enabled: false,
             effective_session_kbps: None,
         }
     }
@@ -521,6 +527,18 @@ pub struct OfficialRelayNodeCert {
 }
 
 impl OfficialRelayNodeCert {
+    /// Derives the `https://` origin corresponding to a `wss://` (or `https://`) relay node URL.
+    pub fn https_base_url(&self) -> Option<String> {
+        let trimmed = self.ws_url.trim().trim_end_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("wss://") {
+            Some(format!("https://{rest}"))
+        } else if trimmed.starts_with("https://") {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        }
+    }
+
     pub fn canonical_payload(&self) -> String {
         format!(
             "kuku-official-relay-v1:{}:{}:{}:{}:{}:{}:{}",
@@ -992,6 +1010,8 @@ pub struct CloudUpdateProfileRequest {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_prefs_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1001,6 +1021,8 @@ pub struct CloudUserProfileResponse {
     pub display_name: String,
     #[serde(default)]
     pub avatar: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_prefs_json: Option<String>,
     pub updated_at_ms: u64,
 }
 
@@ -1255,6 +1277,8 @@ pub struct RelaySessionTicket {
     pub session_id: String,
     pub target_device_id: String,
     pub relay_ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_https_url: Option<String>,
     pub controller_token: String,
     pub host_token: String,
     pub policy: EntitlementPolicy,
@@ -1263,10 +1287,34 @@ pub struct RelaySessionTicket {
     pub relay_node_id: Option<String>,
     #[serde(default)]
     pub official_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel_lanes: Option<u8>,
     /// Top ranked standby Official Relay certificates returned by `KuKu Cloud` so clients can
     /// warm secondary candidates and fail over in <200ms without an extra directory round-trip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standby_candidates: Vec<OfficialRelayNodeCert>,
+}
+
+/// Converts a `/v1/relay/{session_id}` WebSocket URL into its corresponding `KRP-HTTP v1`
+/// `/v1/relay-http/{session_id}` HTTPS/HTTP base URL.
+pub fn relay_ws_to_http_tunnel_url(relay_ws_url: &str) -> Option<String> {
+    let trimmed = relay_ws_url.trim().trim_end_matches('/');
+    let http_url = if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_owned()
+    } else {
+        return None;
+    };
+    if let Some((prefix, sid)) = http_url.rsplit_once("/v1/relay/") {
+        Some(format!("{prefix}/v1/relay-http/{sid}"))
+    } else if http_url.contains("/v1/relay-http/") {
+        Some(http_url)
+    } else {
+        None
+    }
 }
 
 impl RelaySessionTicket {
@@ -1501,6 +1549,8 @@ pub struct CloudPolicyRefreshResponse {
     pub display_name: String,
     #[serde(default)]
     pub avatar: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_prefs_json: Option<String>,
     pub policy: EntitlementPolicy,
     pub lease: DeviceMeshLease,
 }
@@ -1530,6 +1580,8 @@ pub enum SignalEnvelope {
         display_name: String,
         #[serde(default)]
         avatar: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_prefs_json: Option<String>,
     },
     Heartbeat {
         device_id: String,
@@ -1592,6 +1644,8 @@ pub enum SignalEnvelope {
         display_name: String,
         #[serde(default)]
         avatar: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_prefs_json: Option<String>,
         #[serde(default)]
         updated_at_ms: u64,
     },
