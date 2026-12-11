@@ -1229,6 +1229,11 @@ pub struct RelaySessionRequest {
     /// WSS relay rather than plain `ws://` endpoints blocked by browser Mixed Content policy.
     #[serde(default, alias = "requireWss")]
     pub require_wss: bool,
+    /// When `true`, forces allocation on the built-in Cloud relay so browser clients behind
+    /// WebSocket-blocking / WebRTC-blocking firewalls can tunnel KRP E2EE frames over pure HTTPS
+    /// (`/v1/relay-http/{session_id}/{down,poll,up,close}`).
+    #[serde(default, alias = "forceHttpTunnel")]
+    pub force_http_tunnel: bool,
 }
 
 /// Client-attested transport byte counter receipt sent by Controller (`POST /v1/relay/client-receipt`)
