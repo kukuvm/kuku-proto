@@ -669,6 +669,10 @@ pub fn ws_to_http_base(ws_url: &str) -> String {
 pub struct SelfHostedPeerAnnounce {
     pub device_id: String,
     pub peer_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_hex: Option<String>,
     pub display_name: String,
     pub os_platform: String,
     pub node_kind: RemoteNodeKind,
@@ -677,6 +681,8 @@ pub struct SelfHostedPeerAnnounce {
     pub krp_port: u16,
     #[serde(default)]
     pub lan_addrs: Vec<String>,
+    #[serde(default)]
+    pub wan_addrs: Vec<String>,
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
@@ -687,6 +693,10 @@ pub struct SelfHostedPeerAnnounce {
 pub struct SelfHostedPeerSummary {
     pub device_id: String,
     pub peer_code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_hex: Option<String>,
     pub display_name: String,
     pub os_platform: String,
     pub node_kind: RemoteNodeKind,
@@ -707,6 +717,77 @@ pub struct SelfHostedPeerSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfHostedPeersResponse {
     pub peers: Vec<SelfHostedPeerSummary>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub observed_ip: String,
+}
+
+/// Zero-login P2P hole-punch request posted to `POST /v1/self-hosted/punch` on a `kuku-relay` node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfHostedPunchRequest {
+    pub target: String,
+    #[serde(default)]
+    pub controller_device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub controller_addrs: Vec<String>,
+}
+
+/// Zero-login P2P hole-punch response returned by `POST /v1/self-hosted/punch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfHostedPunchResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub punched: bool,
+    #[serde(default)]
+    pub observed_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<SelfHostedPeerSummary>,
+    #[serde(default)]
+    pub host_addrs: Vec<String>,
+}
+
+/// Real-time WebSocket signaling envelope exchanged over `GET /v1/self-hosted/signal` on `kuku-relay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum SelfHostedSignalEnvelope {
+    RegisterHost {
+        registration: SelfHostedPeerAnnounce,
+    },
+    Registered {
+        peer_code: String,
+        #[serde(default)]
+        observed_ip: String,
+        #[serde(default)]
+        server_time_ms: u64,
+    },
+    Heartbeat {
+        device_id: String,
+        #[serde(default)]
+        lan_addrs: Vec<String>,
+        #[serde(default)]
+        wan_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        targets: Option<Vec<RemoteTargetSummary>>,
+    },
+    HeartbeatAck {
+        server_time_ms: u64,
+        #[serde(default)]
+        observed_ip: String,
+    },
+    PunchHoleOffer {
+        session_id: String,
+        controller_device_id: String,
+        peer_addrs: Vec<String>,
+    },
+    PunchHoleReady {
+        session_id: String,
+        host_addrs: Vec<String>,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
 }
 
 /// Computes `HMAC-SHA256(secret, message)` hex without C OpenSSL bindings (matching Node.js `node:crypto`).
