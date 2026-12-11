@@ -36,8 +36,10 @@ pub use cloud::{
     PublicChangelogEntry, PublicOAuthProviderBrief, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership,
     RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket, RelayTrafficReceiptRequest,
     RelayTransportCapabilities,
-    SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPeersResponse, SelfHostedRelayNode,
-    SignalEnvelope, SignedClientOtaArtifact, SignedCloudEndpointDirective,
+    SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPeersResponse,
+    SelfHostedPunchRequest, SelfHostedPunchResponse, SelfHostedRelayNode,
+    SelfHostedSignalEnvelope, SignalEnvelope, SignedClientOtaArtifact,
+    SignedCloudEndpointDirective,
     SignedRelayUpdateManifest, TransportPathKind, account_hint_for_user, derive_peer_code,
     format_peer_code, hex_decode_vec, hex_encode, hmac_sha256_hex, is_newer_semver,
     is_same_major_minor_patch, normalize_peer_code, normalize_private_node_ws_url,
@@ -237,6 +239,10 @@ pub struct DesktopTargetCapabilities {
     pub is_virtual: bool,
     #[serde(default)]
     pub supports_virtual_display: bool,
+    #[serde(default)]
+    pub supports_hide_host_cursor: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_display_ready: Option<bool>,
 }
 
 /// OS-resolved user directory paths advertised by a controlled host (`SHGetKnownFolderPath` on Windows,
@@ -548,6 +554,14 @@ impl TargetCapabilities {
                         | RemoteNodeKind::WindowsDesktop
                         | RemoteNodeKind::LinuxDesktop
                 ),
+                supports_hide_host_cursor: matches!(
+                    kind,
+                    RemoteNodeKind::MacOsDesktop
+                        | RemoteNodeKind::WindowsDesktop
+                        | RemoteNodeKind::LinuxDesktop
+                ),
+                virtual_display_ready: matches!(kind, RemoteNodeKind::MacOsDesktop)
+                    .then_some(true),
             }),
             terminal: Some(TerminalTargetCapabilities::for_node_kind(kind, "user_home")),
             mcp: Some(McpTargetCapabilities {
@@ -673,6 +687,8 @@ impl TargetCapabilities {
                 supports_uac_elevation: false,
                 is_virtual: false,
                 supports_virtual_display: false,
+                supports_hide_host_cursor: false,
+                virtual_display_ready: None,
             }),
             terminal: None,
             mcp: None,
@@ -1012,6 +1028,15 @@ pub enum KrpRpcRequest {
         target_id: String,
         text: String,
     },
+    /// Queries unified clipboard bundle (UTF-8 text + copied file paths + OS sequence counter).
+    GetClipboardBundle {
+        target_id: String,
+    },
+    /// Stages uploaded/remote file paths into the controlled OS file clipboard so `Ctrl+V`/`Cmd+V` pastes them.
+    StageClipboardFiles {
+        target_id: String,
+        remote_paths: Vec<String>,
+    },
     CaptureThumbnail {
         target_id: String,
         #[serde(default)]
@@ -1065,6 +1090,12 @@ pub enum KrpRpcRequest {
     SetCursorCapture {
         target_id: String,
         capture_cursor: bool,
+    },
+    /// Hides or shows the physical mouse cursor on the controlled desktop host monitor(s) without
+    /// disabling virtual cursor shape sync back to the remote controller.
+    SetHostCursorHidden {
+        target_id: String,
+        hidden: bool,
     },
     /// Mobile-only command allowing an authenticated phone/tablet controller on the same account
     /// to remotely sign out a desktop computer's account (`Windows / macOS / Linux`).
@@ -1235,6 +1266,20 @@ pub enum KrpRpcRequest {
 
 fn default_persistent_true() -> bool {
     true
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+/// File or directory reference carried in an OS clipboard bundle (`docs/08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardFileItem {
+    pub name: String,
+    pub remote_path: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub is_dir: bool,
 }
 
 /// Live metadata summary of a persistent remote PTY session (`docs/11` §5.3).
@@ -1414,6 +1459,12 @@ pub enum KrpRpcMessage {
     ClipboardData {
         target_id: String,
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<ClipboardFileItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        seq: u64,
     },
     ThumbnailFrame {
         target_id: String,
@@ -1872,9 +1923,25 @@ mod tests {
         let clip_msg = KrpRpcMessage::ClipboardData {
             target_id: "primary".into(),
             text: "KuKu-Clipboard-Sync".into(),
+            files: Vec::new(),
+            kind: Some("text".into()),
+            seq: 1,
         };
         let msg_json = serde_json::to_string(&clip_msg).unwrap();
         assert!(msg_json.contains("clipboard_data"));
+
+        let legacy_clip: KrpRpcMessage = serde_json::from_str(
+            r#"{"event":"clipboard_data","data":{"target_id":"primary","text":"legacy"}}"#,
+        )
+        .unwrap();
+        match legacy_clip {
+            KrpRpcMessage::ClipboardData { text, files, seq, .. } => {
+                assert_eq!(text, "legacy");
+                assert!(files.is_empty());
+                assert_eq!(seq, 0);
+            }
+            _ => panic!("expected ClipboardData"),
+        }
 
         let list_req = KrpRpcRequest::ListFiles {
             target_id: "vm-1".into(),
@@ -2041,5 +2108,20 @@ mod tests {
             }
             _ => panic!("expected HostUpdatingHandoff"),
         }
+
+        let hide_req = KrpRpcRequest::SetHostCursorHidden {
+            target_id: "display-main".into(),
+            hidden: true,
+        };
+        let stage_req = KrpRpcRequest::StageClipboardFiles {
+            target_id: "display-main".into(),
+            remote_paths: vec!["@downloads/KuKuClipboard/demo.png".into()],
+        };
+        assert!(serde_json::to_string(&hide_req)
+            .unwrap()
+            .contains("set_host_cursor_hidden"));
+        assert!(serde_json::to_string(&stage_req)
+            .unwrap()
+            .contains("stage_clipboard_files"));
     }
 }
