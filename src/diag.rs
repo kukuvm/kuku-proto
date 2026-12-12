@@ -205,9 +205,10 @@ pub fn scrub_diagnostic_local_text(raw: &str) -> String {
 }
 
 /// Privacy-safe scrubber for Cloud Feedback uploads: applies [`scrub_diagnostic_local_text`] PLUS
-/// subnet-preserving IPv4 masking (`192.168.1.7:17582` -> `192.168.*.*:17582`, `198.18.0.89:443` ->
-/// `198.18.*.*:443`, `203.0.113.25:17690` -> `203.0.*.*:17690`) so LAN vs Fake-IP TUN vs Tailscale
-/// vs Public Relay remains 100% diagnosable without exposing exact customer IP addresses!
+/// subnet-preserving IPv4 and IPv6 masking (`192.168.1.7:17582` -> `192.168.*.*:17582`,
+/// `[fdeb:9669:b057:0:103f:4d93:4808:7f81]:17582` -> `[fdeb:9669:*:*]:17582`,
+/// `[2408:8220:4a11:12::88]:17582` -> `[2408:8220:*:*]:17582`) so LAN vs Fake-IP TUN vs Tailscale
+/// vs ISP Global IPv6 vs Public Relay remains 100% diagnosable without exposing exact customer IPs!
 pub fn scrub_diagnostic_upload_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for line in raw.split_inclusive('\n') {
@@ -222,9 +223,139 @@ pub fn scrub_diagnostic_upload_text(raw: &str) -> String {
                 out.push(' ');
             }
             first = false;
-            out.push_str(&mask_ipv4_subnet_preserving(word));
+            let v6_masked = mask_ipv6_subnet_preserving(word);
+            out.push_str(&mask_ipv4_subnet_preserving(&v6_masked));
         }
         out.push_str(nl);
+    }
+    out
+}
+
+fn is_ip_token_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        '[' | ']'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | '"'
+            | '\''
+            | ','
+            | ';'
+            | '='
+            | '/'
+            | '?'
+            | '&'
+            | '|'
+            | '!'
+    )
+}
+
+fn mask_parsed_ipv6_subnet_preserving(
+    raw_lit: &str,
+    require_unbracketed_guard: bool,
+) -> Option<String> {
+    if raw_lit.bytes().filter(|&b| b == b':').count() < 2 {
+        return None;
+    }
+    let (addr_part, zone_opt) = match raw_lit.split_once('%') {
+        Some((a, z)) => {
+            if z.is_empty()
+                || !z
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return None;
+            }
+            (a, Some(z))
+        }
+        None => (raw_lit, None),
+    };
+    let v6 = addr_part.parse::<std::net::Ipv6Addr>().ok()?;
+    let segs = v6.segments();
+    let has_single_colon = addr_part.replace("::", "").contains(':');
+    if require_unbracketed_guard
+        && !has_single_colon
+        && !v6.is_loopback()
+        && !v6.is_unspecified()
+        && v6.to_ipv4_mapped().is_none()
+        && !addr_part.bytes().any(|b| b.is_ascii_digit())
+        && !(0x2000..=0x3fff).contains(&segs[0])
+        && segs[0] < 0xfc00
+    {
+        return None;
+    }
+    if v6.is_loopback() || v6.is_unspecified() {
+        return Some(raw_lit.to_owned());
+    }
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        if v4.is_loopback() || v4.is_unspecified() {
+            return Some(raw_lit.to_owned());
+        }
+        let o = v4.octets();
+        return Some(match zone_opt {
+            Some(z) => format!("::ffff:{}.{}.*.*%{z}", o[0], o[1]),
+            None => format!("::ffff:{}.{}.*.*", o[0], o[1]),
+        });
+    }
+    Some(match zone_opt {
+        Some(z) => format!("{:x}:{:x}:*:*%{z}", segs[0], segs[1]),
+        None => format!("{:x}:{:x}:*:*", segs[0], segs[1]),
+    })
+}
+
+fn mask_ipv6_subnet_preserving(word: &str) -> String {
+    if word.bytes().filter(|&b| b == b':').count() < 2 {
+        return word.to_owned();
+    }
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut span_start: Option<usize> = None;
+
+    let flush_span = |start: usize, end: usize, out: &mut String| {
+        let span = &word[start..end];
+        if span.bytes().filter(|&b| b == b':').count() < 2 {
+            out.push_str(span);
+            return;
+        }
+        let is_bracketed =
+            start > 0 && end < bytes.len() && bytes[start - 1] == b'[' && bytes[end] == b']';
+        let core = span.trim_end_matches('.');
+        let dot_suffix = &span[core.len()..];
+        if let Some(masked) = mask_parsed_ipv6_subnet_preserving(core, !is_bracketed) {
+            out.push_str(&masked);
+            out.push_str(dot_suffix);
+            return;
+        }
+        if !is_bracketed
+            && core.ends_with(':')
+            && !core.ends_with("::")
+            && let Some(masked) =
+                mask_parsed_ipv6_subnet_preserving(&core[..core.len() - 1], true)
+        {
+            out.push_str(&masked);
+            out.push(':');
+            out.push_str(dot_suffix);
+            return;
+        }
+        out.push_str(span);
+    };
+
+    for (idx, ch) in word.char_indices() {
+        if is_ip_token_delimiter(ch) {
+            if let Some(start) = span_start.take() {
+                flush_span(start, idx, &mut out);
+            }
+            out.push(ch);
+        } else if span_start.is_none() {
+            span_start = Some(idx);
+        }
+    }
+    if let Some(start) = span_start {
+        flush_span(start, word.len(), &mut out);
     }
     out
 }
@@ -573,7 +704,7 @@ pub fn record_diag(level: DiagLevel, category: &str, message: &str) {
 }
 
 /// Exports a bounded diagnostic log snapshot for UI preview or Customer Feedback upload.
-/// When `for_upload` is `true`, applies subnet-preserving IPv4 masking via [`scrub_diagnostic_upload_text`].
+/// When `for_upload` is `true`, applies subnet-preserving IPv4/IPv6 masking via [`scrub_diagnostic_upload_text`].
 pub fn get_diagnostic_log_snapshot(
     max_lines: usize,
     warn_only: bool,
@@ -796,6 +927,52 @@ mod tests {
         assert!(!out.contains("secret_jwt_99"));
         assert!(!out.contains("654321"));
         assert!(!out.contains("113.25"));
+    }
+
+    #[test]
+    fn scrub_upload_masks_ipv6_subnets_while_preserving_timestamps_loopback_and_rust_paths() {
+        let ticket_net_env = "2026-12-13T01:39:47.056+08:00 [INFO] [net.env] flavor=Full lan_ips=[\"192.168.1.7:17582\", \"[fdeb:9669:b057:0:103f:4d93:4808:7f81]:17582\", \"[2408:8220:4a11:12::88]:17582\"] tun_active=true phys_egress=Some((192.168.1.7, Some(14))) phys_egress_v6=Some((2408:8220:4a11:12::88, Some(14)))";
+        let out = scrub_diagnostic_upload_text(ticket_net_env);
+        assert!(
+            out.contains("2026-12-13T01:39:47.056+08:00"),
+            "ISO timestamp must stay intact: {out}"
+        );
+        assert!(
+            out.contains("\"192.168.*.*:17582\""),
+            "IPv4 LAN subnet must be masked: {out}"
+        );
+        assert!(
+            out.contains("\"[fdeb:9669:*:*]:17582\""),
+            "ULA IPv6 must preserve /32 prefix only: {out}"
+        );
+        assert!(
+            out.contains("\"[2408:8220:*:*]:17582\""),
+            "Global unicast IPv6 must preserve /32 prefix only: {out}"
+        );
+        assert!(
+            out.contains("phys_egress=Some((192.168.*.*, Some(14)))"),
+            "phys_egress IPv4 must be masked: {out}"
+        );
+        assert!(
+            out.contains("phys_egress_v6=Some((2408:8220:*:*, Some(14)))"),
+            "phys_egress_v6 IPv6 must be masked: {out}"
+        );
+        assert!(!out.contains("b057"), "leaked IPv6 hextet: {out}");
+        assert!(!out.contains("7f81"), "leaked IPv6 IID: {out}");
+        assert!(!out.contains("4a11"), "leaked IPv6 /48 hextet: {out}");
+
+        let mixed = "ll=[fe80::1%en0]:17582 url=udp://[2408:8220:4a11:12::88]:17582 ip=240e:390:1234::1 mapped=[::ffff:192.168.31.9]:17582 lo6=[::1]:17582 unspec=:: lo_map=::ffff:127.0.0.1 zero_map=::ffff:0.0.0.0 path1=foo::bar path2=cafe::beef";
+        let mixed_out = scrub_diagnostic_upload_text(mixed);
+        assert!(mixed_out.contains("ll=[fe80:0:*:*%en0]:17582"), "got: {mixed_out}");
+        assert!(mixed_out.contains("url=udp://[2408:8220:*:*]:17582"), "got: {mixed_out}");
+        assert!(mixed_out.contains("ip=240e:390:*:*"), "got: {mixed_out}");
+        assert!(mixed_out.contains("mapped=[::ffff:192.168.*.*]:17582"), "got: {mixed_out}");
+        assert!(mixed_out.contains("lo6=[::1]:17582"), "got: {mixed_out}");
+        assert!(mixed_out.contains("unspec=::"), "got: {mixed_out}");
+        assert!(mixed_out.contains("lo_map=::ffff:127.0.0.1"), "got: {mixed_out}");
+        assert!(mixed_out.contains("zero_map=::ffff:0.0.0.0"), "got: {mixed_out}");
+        assert!(mixed_out.contains("path1=foo::bar"), "got: {mixed_out}");
+        assert!(mixed_out.contains("path2=cafe::beef"), "got: {mixed_out}");
     }
 
     #[test]

@@ -240,7 +240,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-/// Scrubs local filesystem usernames, emails, IPv4 literals, and bearer/session tokens from crash strings.
+/// Scrubs local filesystem usernames, emails, IPv4/IPv6 literals, and bearer/session tokens from crash strings.
 pub fn scrub_crash_text(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
@@ -302,6 +302,124 @@ pub fn scrub_crash_text(raw: &str) -> String {
     scrubbed
 }
 
+fn is_crash_ip_token_delimiter(c: char) -> bool {
+    matches!(
+        c,
+        '[' | ']'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+            | '<'
+            | '>'
+            | '"'
+            | '\''
+            | ','
+            | ';'
+            | '='
+            | '/'
+            | '?'
+            | '&'
+            | '|'
+            | '!'
+    )
+}
+
+fn should_scrub_ipv6_literal(raw_lit: &str, require_unbracketed_guard: bool) -> bool {
+    if raw_lit.bytes().filter(|&b| b == b':').count() < 2 {
+        return false;
+    }
+    let addr_part = match raw_lit.split_once('%') {
+        Some((a, z)) => {
+            if z.is_empty()
+                || !z
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            {
+                return false;
+            }
+            a
+        }
+        None => raw_lit,
+    };
+    let Ok(v6) = addr_part.parse::<std::net::Ipv6Addr>() else {
+        return false;
+    };
+    let segs = v6.segments();
+    let has_single_colon = addr_part.replace("::", "").contains(':');
+    if require_unbracketed_guard
+        && !has_single_colon
+        && !v6.is_loopback()
+        && !v6.is_unspecified()
+        && v6.to_ipv4_mapped().is_none()
+        && !addr_part.bytes().any(|b| b.is_ascii_digit())
+        && !(0x2000..=0x3fff).contains(&segs[0])
+        && segs[0] < 0xfc00
+    {
+        return false;
+    }
+    if v6.is_loopback() || v6.is_unspecified() {
+        return false;
+    }
+    if let Some(v4) = v6.to_ipv4_mapped()
+        && (v4.is_loopback() || v4.is_unspecified())
+    {
+        return false;
+    }
+    true
+}
+
+fn scrub_ipv6_in_token(word: &str) -> String {
+    if word.bytes().filter(|&b| b == b':').count() < 2 {
+        return word.to_owned();
+    }
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len());
+    let mut span_start: Option<usize> = None;
+
+    let flush_span = |start: usize, end: usize, out: &mut String| {
+        let span = &word[start..end];
+        if span.bytes().filter(|&b| b == b':').count() < 2 {
+            out.push_str(span);
+            return;
+        }
+        let is_bracketed =
+            start > 0 && end < bytes.len() && bytes[start - 1] == b'[' && bytes[end] == b']';
+        let core = span.trim_end_matches('.');
+        let dot_suffix = &span[core.len()..];
+        if should_scrub_ipv6_literal(core, !is_bracketed) {
+            out.push_str("<IPV6>");
+            out.push_str(dot_suffix);
+            return;
+        }
+        if !is_bracketed
+            && core.ends_with(':')
+            && !core.ends_with("::")
+            && should_scrub_ipv6_literal(&core[..core.len() - 1], true)
+        {
+            out.push_str("<IPV6>:");
+            out.push_str(dot_suffix);
+            return;
+        }
+        out.push_str(span);
+    };
+
+    for (idx, ch) in word.char_indices() {
+        if is_crash_ip_token_delimiter(ch) {
+            if let Some(start) = span_start.take() {
+                flush_span(start, idx, &mut out);
+            }
+            out.push(ch);
+        } else if span_start.is_none() {
+            span_start = Some(idx);
+        }
+    }
+    if let Some(start) = span_start {
+        flush_span(start, word.len(), &mut out);
+    }
+    out
+}
+
 fn scrub_single_token(word: &str) -> String {
     let trimmed = word.trim_matches(|c: char| {
         matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';')
@@ -316,8 +434,12 @@ fn scrub_single_token(word: &str) -> String {
             return word.replace(trimmed, "<EMAIL>");
         }
     }
+    let v6_scrubbed = scrub_ipv6_in_token(word);
     // Check IPv4 `a.b.c.d` (with optional `:port`)
-    let host_part = trimmed.split(':').next().unwrap_or(trimmed);
+    let trimmed_v4 = v6_scrubbed.trim_matches(|c: char| {
+        matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | '"' | '\'' | ',' | ';')
+    });
+    let host_part = trimmed_v4.split(':').next().unwrap_or(trimmed_v4);
     let octs: Vec<&str> = host_part.split('.').collect();
     if octs.len() == 4
         && octs
@@ -326,10 +448,10 @@ fn scrub_single_token(word: &str) -> String {
     {
         // Keep `127.0.0.1` / `0.0.0.0`? Scrubbing private/public IPs except `127.0.0.1` keeps loopback context useful while hiding LAN/WAN IPs!
         if host_part != "127.0.0.1" && host_part != "0.0.0.0" {
-            return word.replace(host_part, "<IPV4>");
+            return v6_scrubbed.replace(host_part, "<IPV4>");
         }
     }
-    word.to_owned()
+    v6_scrubbed
 }
 
 // ======================= Runtime Crash Guardian & Watchdog =======================
@@ -1197,6 +1319,26 @@ mod tests {
         assert!(req.breadcrumbs.is_empty(), "breadcrumbs must be stripped when not consented");
         assert!(req.user_note.is_none(), "user_note must be stripped when not consented");
         assert!(req.location.as_deref().unwrap().contains("/Users/<USER>"));
+    }
+
+    #[test]
+    fn scrubs_bracketed_and_unbracketed_ipv6_while_keeping_loopback_and_rust_symbols() {
+        let dirty = "connect failed udp://[2408:8220:4a11:12::88]:17582 ula=[\"[fdeb:9669:b057:0:103f:4d93:4808:7f81]:17582\"] ll=[fe80::1%en0]:17582 raw=240e:390:1234::1 mapped=[::ffff:192.168.31.88]:17582 lo=[::1]:17582 unspec=:: lo_map=[::ffff:127.0.0.1]:17582 sym=std::panicking::begin_panic hex_mod=cafe::beef at=2026-12-13T01:39:47.056+08:00";
+        let clean = scrub_crash_text(dirty);
+        assert!(clean.contains("udp://[<IPV6>]:17582"), "clean={clean}");
+        assert!(clean.contains("ula=[\"[<IPV6>]:17582\"]"), "clean={clean}");
+        assert!(clean.contains("ll=[<IPV6>]:17582"), "clean={clean}");
+        assert!(clean.contains("raw=<IPV6>"), "clean={clean}");
+        assert!(clean.contains("mapped=[<IPV6>]:17582"), "clean={clean}");
+        assert!(clean.contains("lo=[::1]:17582"), "clean={clean}");
+        assert!(clean.contains("unspec=::"), "clean={clean}");
+        assert!(clean.contains("lo_map=[::ffff:127.0.0.1]:17582"), "clean={clean}");
+        assert!(clean.contains("sym=std::panicking::begin_panic"), "clean={clean}");
+        assert!(clean.contains("hex_mod=cafe::beef"), "clean={clean}");
+        assert!(clean.contains("at=2026-12-13T01:39:47.056+08:00"), "clean={clean}");
+        assert!(!clean.contains("2408:8220"), "clean={clean}");
+        assert!(!clean.contains("fdeb:9669"), "clean={clean}");
+        assert!(!clean.contains("240e:390"), "clean={clean}");
     }
 
     #[test]
