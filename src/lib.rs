@@ -1125,6 +1125,10 @@ pub enum KrpRpcRequest {
         target_id: String,
         width: u32,
         height: u32,
+        /// Optional HiDPI preference (`None` = auto-prefer HiDPI when available, `Some(true)` = enable
+        /// Retina/HiDPI scaling, `Some(false)` = disable HiDPI / `1x` Low-DPI).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hi_dpi: Option<bool>,
     },
     /// Dynamically creates an extended virtual display on the controlled desktop host.
     CreateVirtualDisplay {
@@ -1277,6 +1281,19 @@ pub enum KrpRpcRequest {
         #[serde(default = "default_persistent_true")]
         allow_restart: bool,
     },
+    /// Resolves the remote directory or window drop behavior under normalized `[0..=65535]`
+    /// monitor coordinates `(norm_x, norm_y)` for mouse drag-and-drop file copy (`docs/08`).
+    ResolveDropTarget {
+        target_id: String,
+        norm_x: u16,
+        norm_y: u16,
+    },
+    /// Queries whether the controlled desktop host currently has an active mouse file/folder drag
+    /// (e.g. `NSPasteboardNameDrag` on macOS or active Explorer/Desktop drag selection on Windows)
+    /// so the controller can offer Remote -> Local mouse drag-and-drop (`docs/08`).
+    InspectActiveFileDrag {
+        target_id: String,
+    },
 }
 
 fn default_persistent_true() -> bool {
@@ -1295,6 +1312,22 @@ pub struct ClipboardFileItem {
     pub size_bytes: u64,
     #[serde(default)]
     pub is_dir: bool,
+}
+
+/// Resolved remote drop destination under `(norm_x, norm_y)` (`docs/08`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedDropTarget {
+    /// `"desktop"` | `"explorer"` | `"finder"` | `"file_manager"` | `"app_window"` | `"fallback"`
+    pub target_kind: String,
+    /// Scoped or absolute writable remote directory when dropping onto Desktop or an open folder window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
+    /// Human-friendly destination folder name for HUD toast feedback.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_label: String,
+    /// `true` when dropping over a non-folder application window where staging to OS file clipboard + paste is preferred.
+    #[serde(default)]
+    pub prefer_clipboard_paste: bool,
 }
 
 /// Live metadata summary of a persistent remote PTY session (`docs/11` §5.3).
@@ -1355,6 +1388,34 @@ pub struct DisplayResolutionOption {
     pub height: u32,
     #[serde(default)]
     pub is_native: bool,
+    /// Whether a Retina / HiDPI (`2x` backing pixels or scaled DPI) mode is available at `(width, height)`.
+    #[serde(default)]
+    pub has_hi_dpi: bool,
+    /// Whether an unscaled `1x` Low-DPI mode is available at `(width, height)`.
+    #[serde(default)]
+    pub has_lo_dpi: bool,
+}
+
+/// Full display mode and HiDPI scaling snapshot for a controlled monitor (`ListDisplayModes`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayModesSnapshot {
+    pub current: (u32, u32),
+    pub original: (u32, u32),
+    pub modes: Vec<DisplayResolutionOption>,
+    /// Whether the monitor is currently operating in HiDPI / Retina scaled mode.
+    #[serde(default)]
+    pub current_hi_dpi: bool,
+    /// Whether the monitor / host OS supports toggling HiDPI scaling dynamically.
+    #[serde(default)]
+    pub supports_hi_dpi: bool,
+}
+
+/// Result returned after applying a display resolution / HiDPI mode switch (`SetDisplayResolution`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedDisplayResolution {
+    pub logical: (u32, u32),
+    pub pixel: (u32, u32),
+    pub hi_dpi: bool,
 }
 
 /// Monitor-local pixel crop rectangle `[x, y, width, height]` for region-of-interest screen snapshots.
@@ -1534,6 +1595,10 @@ pub enum KrpRpcMessage {
         current: (u32, u32),
         original: (u32, u32),
         modes: Vec<DisplayResolutionOption>,
+        #[serde(default)]
+        current_hi_dpi: bool,
+        #[serde(default)]
+        supports_hi_dpi: bool,
     },
     TerminalEnvironment {
         target_id: String,
@@ -1648,6 +1713,26 @@ pub enum KrpRpcMessage {
         preferred_endpoints: Vec<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         monitor_id: String,
+    },
+    /// Reply to [`KrpRpcRequest::ResolveDropTarget`] describing the folder/window under the drop point.
+    DropTargetResolved {
+        target_id: String,
+        target_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_dir: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        display_label: String,
+        #[serde(default)]
+        prefer_clipboard_paste: bool,
+    },
+    /// Reply to [`KrpRpcRequest::InspectActiveFileDrag`] listing files/folders currently dragged on the host.
+    ActiveFileDragData {
+        target_id: String,
+        active: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<ClipboardFileItem>,
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        seq: u64,
     },
     Error {
         code: String,
@@ -2150,6 +2235,21 @@ mod tests {
         assert!(serde_json::to_string(&stage_req)
             .unwrap()
             .contains("stage_clipboard_files"));
+
+        let resolve_req = KrpRpcRequest::ResolveDropTarget {
+            target_id: "display-0".into(),
+            norm_x: 32768,
+            norm_y: 16384,
+        };
+        let drag_req = KrpRpcRequest::InspectActiveFileDrag {
+            target_id: "display-0".into(),
+        };
+        assert!(serde_json::to_string(&resolve_req)
+            .unwrap()
+            .contains("resolve_drop_target"));
+        assert!(serde_json::to_string(&drag_req)
+            .unwrap()
+            .contains("inspect_active_file_drag"));
     }
 
     #[test]
@@ -2192,5 +2292,56 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy_profile.client_prefs_json, None);
+
+        // Legacy `SetDisplayResolution` without `hi_dpi` defaults to `None` (Auto HiDPI)
+        let legacy_set_res: KrpRpcRequest = serde_json::from_value(serde_json::json!({
+            "method": "set_display_resolution",
+            "params": {
+                "target_id": "display-0",
+                "width": 1920,
+                "height": 1080
+            }
+        }))
+        .unwrap();
+        match legacy_set_res {
+            KrpRpcRequest::SetDisplayResolution {
+                target_id,
+                width,
+                height,
+                hi_dpi,
+            } => {
+                assert_eq!(target_id, "display-0");
+                assert_eq!((width, height), (1920, 1080));
+                assert_eq!(hi_dpi, None);
+            }
+            other => panic!("expected SetDisplayResolution, got {other:?}"),
+        }
+
+        // Legacy `DisplayModes` without `current_hi_dpi` / `supports_hi_dpi` / `has_hi_dpi` deserializes cleanly
+        let legacy_modes: KrpRpcMessage = serde_json::from_value(serde_json::json!({
+            "event": "display_modes",
+            "data": {
+                "target_id": "display-0",
+                "current": [1920, 1080],
+                "original": [1920, 1080],
+                "modes": [{ "width": 1920, "height": 1080, "is_native": true }]
+            }
+        }))
+        .unwrap();
+        match legacy_modes {
+            KrpRpcMessage::DisplayModes {
+                current_hi_dpi,
+                supports_hi_dpi,
+                modes,
+                ..
+            } => {
+                assert!(!current_hi_dpi);
+                assert!(!supports_hi_dpi);
+                assert_eq!(modes.len(), 1);
+                assert!(!modes[0].has_hi_dpi);
+                assert!(!modes[0].has_lo_dpi);
+            }
+            other => panic!("expected DisplayModes, got {other:?}"),
+        }
     }
 }
