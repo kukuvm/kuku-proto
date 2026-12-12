@@ -54,6 +54,16 @@ pub const OP_TUNNEL_DATA: u8 = 0x30;
 pub const OP_TUNNEL_ACK: u8 = 0x31;
 /// Bidirectional TCP port-tunnel stream half-close (`EOF`) or full reset (`RST`) packet (`0x32`).
 pub const OP_TUNNEL_CLOSE: u8 = 0x32;
+/// Self-describing forward-compatible binary TLV extension envelope (`0x70`:
+/// `[0x70, flags: u8, ext_id: u16 LE, payload_len: u32 LE, payload...]`).
+pub const OP_EXT_ENVELOPE: u8 = 0x70;
+/// Flag bit in [`KrpBinaryExtPacket::flags`] indicating the receiver must reject rather than
+/// silently ignore an unrecognized `ext_id`.
+pub const EXT_PACKET_FLAG_MUST_UNDERSTAND: u8 = 0x01;
+/// Fixed header length of [`KrpBinaryExtPacket`] (`8` bytes).
+pub const EXT_ENVELOPE_HEADER_LEN: usize = 8;
+/// Maximum payload bytes allowed in a single [`KrpBinaryExtPacket`] (`4 MiB`).
+pub const MAX_EXT_ENVELOPE_PAYLOAD: usize = 4 * 1024 * 1024;
 /// Flag bit in `TunnelClosePacket::flags` indicating graceful TCP write-half EOF (`shutdown(Write)`).
 pub const TUNNEL_CLOSE_FLAG_EOF: u8 = 0x01;
 /// Flag bit in `TunnelClosePacket::flags` indicating immediate bilateral stream teardown (`RST`).
@@ -1354,7 +1364,9 @@ impl TunnelClosePacket {
         }
         let flags = packet[5];
         let known_flags = TUNNEL_CLOSE_FLAG_EOF | TUNNEL_CLOSE_FLAG_RST;
-        if flags == 0 || (flags & !known_flags) != 0 {
+        // Forward-compatible bitmask: ignore unknown future extension bits as long as at least one
+        // known close action bit (`EOF` or `RST`) is present.
+        if (flags & known_flags) == 0 {
             return Err(KrpError::InvalidWirePacket(
                 "invalid tcp tunnel close flags".into(),
             ));
@@ -1362,6 +1374,66 @@ impl TunnelClosePacket {
         Ok(Self {
             stream_id: u32::from_le_bytes([packet[1], packet[2], packet[3], packet[4]]),
             flags,
+        })
+    }
+}
+
+/// Self-describing binary TLV extension envelope (`OP_EXT_ENVELOPE = 0x70`) allowing future KRP
+/// binary sub-protocols to traverse E2EE tunnels with explicit length framing and negotiation flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KrpBinaryExtPacket {
+    pub flags: u8,
+    pub ext_id: u16,
+    pub payload: Vec<u8>,
+}
+
+impl KrpBinaryExtPacket {
+    #[inline]
+    pub fn must_understand(&self) -> bool {
+        (self.flags & EXT_PACKET_FLAG_MUST_UNDERSTAND) != 0
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, KrpError> {
+        if self.payload.len() > MAX_EXT_ENVELOPE_PAYLOAD {
+            return Err(KrpError::InvalidWirePacket(format!(
+                "binary extension payload exceeds {MAX_EXT_ENVELOPE_PAYLOAD} bytes"
+            )));
+        }
+        let len_u32 = self.payload.len() as u32;
+        let mut out = Vec::with_capacity(EXT_ENVELOPE_HEADER_LEN + self.payload.len());
+        out.push(OP_EXT_ENVELOPE);
+        out.push(self.flags);
+        out.extend_from_slice(&self.ext_id.to_le_bytes());
+        out.extend_from_slice(&len_u32.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+        Ok(out)
+    }
+
+    pub fn decode(packet: &[u8]) -> Result<Self, KrpError> {
+        if packet.len() < EXT_ENVELOPE_HEADER_LEN || packet[0] != OP_EXT_ENVELOPE {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid KRP binary extension envelope header".into(),
+            ));
+        }
+        let flags = packet[1];
+        let ext_id = u16::from_le_bytes([packet[2], packet[3]]);
+        let payload_len =
+            u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]) as usize;
+        if payload_len > MAX_EXT_ENVELOPE_PAYLOAD {
+            return Err(KrpError::InvalidWirePacket(format!(
+                "KRP binary extension payload ({payload_len} B) exceeds cap"
+            )));
+        }
+        let body = &packet[EXT_ENVELOPE_HEADER_LEN..];
+        if body.len() < payload_len {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated KRP binary extension payload".into(),
+            ));
+        }
+        Ok(Self {
+            flags,
+            ext_id,
+            payload: body[..payload_len].to_vec(),
         })
     }
 }
@@ -1884,5 +1956,31 @@ mod wire_lock_flag_tests {
             KrpInputPacket::decode(&[OP_INPUT_TARGET_BIND, 2, 0xff, 0xfe]),
             Err(KrpError::InvalidWirePacket(_))
         ));
+    }
+
+    #[test]
+    fn binary_ext_envelope_and_forward_compat_tunnel_close_flags_roundtrip() {
+        let ext_pkt = KrpBinaryExtPacket {
+            flags: EXT_PACKET_FLAG_MUST_UNDERSTAND,
+            ext_id: 0x0402,
+            payload: vec![1, 2, 3, 4, 5],
+        };
+        let mut wire = ext_pkt.encode().expect("encode binary ext");
+        // Trailing extension bytes beyond `payload_len` are safely ignored.
+        wire.extend_from_slice(&[0xAA, 0xBB]);
+        let decoded = KrpBinaryExtPacket::decode(&wire).expect("decode binary ext");
+        assert_eq!(decoded, ext_pkt);
+        assert!(decoded.must_understand());
+
+        // TunnelClosePacket accepts future high flag bits when EOF or RST is set.
+        let mut close_raw = TunnelClosePacket {
+            stream_id: 77,
+            flags: TUNNEL_CLOSE_FLAG_EOF,
+        }
+        .encode();
+        close_raw[5] |= 0x80;
+        let close_dec = TunnelClosePacket::decode(&close_raw).expect("forward-compat close flags");
+        assert!(close_dec.is_eof());
+        assert!(!close_dec.is_reset());
     }
 }

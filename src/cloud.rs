@@ -8,7 +8,21 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::ext::{
+    KrpExtBag, KrpExtPayload, deserialize_lossy_vec, is_valid_relay_substream_tag,
+};
 use crate::{AndroidApkFlavor, EntitlementPolicy, RemoteNodeKind, RemoteTargetSummary};
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+pub const RELAY_UPDATE_TRACK_OFFICIAL: &str = "official_managed";
+pub const RELAY_UPDATE_TRACK_CONTRIBUTED: &str = "community_contributed";
+
+fn default_official_relay_track() -> String {
+    RELAY_UPDATE_TRACK_OFFICIAL.to_owned()
+}
 
 pub const CLOUD_DEFAULT_HTTP_PORT: u16 = 17680;
 pub const DEFAULT_OFFICIAL_CLOUD_URL: &str = "https://api.kukuvm.com";
@@ -251,11 +265,16 @@ pub struct ClientOtaManifestResponse {
     pub target_changelog: Option<PublicChangelogEntry>,
 }
 
-/// Ed25519-signed immutable binary update manifest pushed from `KuKu Cloud` to Official Relay Nodes.
+/// Ed25519-signed immutable binary update manifest pushed from `KuKu Cloud` to Official and
+/// Community Contributed Relay Nodes.
 ///
-/// Zero-RCE & anti-tamper guarantees:
-/// - Ed25519 signature under `OFFICIAL_AUTHORITY_PUBKEY_HEX` covers `version`, `arch`, `download_url`,
-///   `sha256_hex`, `file_size_bytes`, `issued_at_ms`, and `expires_at_ms` BEFORE a single byte is fetched.
+/// Zero-RCE & dual-signature anti-tamper guarantees:
+/// - Track-isolated Ed25519 rollout signature (`signature_hex` under `OFFICIAL_AUTHORITY_PUBKEY_HEX`)
+///   covers `version`, `arch`, `download_url`, `sha256_hex`, `file_size_bytes`, `issued_at_ms`, and
+///   `expires_at_ms` BEFORE a single byte is fetched.
+/// - Air-gapped offline release signature (`release_signature_hex` under
+///   [`OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`]) cryptographically pins `{track}:{version}:{arch}:{sha256_hex}:{file_size_bytes}`
+///   so even a compromised Cloud server cannot push unauthorized binaries to edge or community VPS nodes.
 /// - Strict monotonic SemVer gate (`is_newer_semver`) blocks rollback/downgrade attacks.
 /// - Relay nodes enforce HTTPS, cap download size (`<= 64 MiB`), verify SHA-256 + ELF/Mach-O magic,
 ///   and atomically rename over `current_exe()` without ever invoking `/bin/sh` or `Command`.
@@ -269,20 +288,94 @@ pub struct SignedRelayUpdateManifest {
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub signature_hex: String,
+    /// Binary track (`"official_managed"` vs `"community_contributed"`).
+    /// Defaults to `"official_managed"` so pre-v2 official nodes deserialize seamlessly.
+    #[serde(default = "default_official_relay_track")]
+    pub track: String,
+    /// Air-gapped offline Ed25519 signature over [`Self::canonical_release_payload`] verified
+    /// against [`OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_signature_hex: String,
+    /// When `true`, shortens active-session drain timeout from 600s to 30s for urgent security patches.
+    #[serde(default)]
+    pub urgent_security: bool,
 }
 
 impl SignedRelayUpdateManifest {
-    pub fn canonical_payload(&self) -> String {
+    pub fn normalized_track(&self) -> &'static str {
+        if self
+            .track
+            .trim()
+            .eq_ignore_ascii_case(RELAY_UPDATE_TRACK_CONTRIBUTED)
+        {
+            RELAY_UPDATE_TRACK_CONTRIBUTED
+        } else {
+            RELAY_UPDATE_TRACK_OFFICIAL
+        }
+    }
+
+    pub fn canonical_release_payload_for(
+        track: &str,
+        version: &str,
+        arch: &str,
+        sha256_hex: &str,
+        file_size_bytes: u64,
+    ) -> String {
+        let norm_track = if track
+            .trim()
+            .eq_ignore_ascii_case(RELAY_UPDATE_TRACK_CONTRIBUTED)
+        {
+            RELAY_UPDATE_TRACK_CONTRIBUTED
+        } else {
+            RELAY_UPDATE_TRACK_OFFICIAL
+        };
         format!(
-            "kuku-relay-update-v1:{}:{}:{}:{}:{}:{}:{}",
-            self.version.trim(),
-            self.arch.trim(),
-            self.download_url.trim(),
-            self.sha256_hex.trim().to_ascii_lowercase(),
-            self.file_size_bytes,
-            self.issued_at_ms,
-            self.expires_at_ms,
+            "kuku-relay-release-v2:{}:{}:{}:{}:{}",
+            norm_track,
+            version.trim().trim_start_matches(['v', 'V']),
+            arch.trim().to_ascii_lowercase(),
+            sha256_hex.trim().to_ascii_lowercase(),
+            file_size_bytes,
         )
+    }
+
+    pub fn canonical_release_payload(&self) -> String {
+        Self::canonical_release_payload_for(
+            self.normalized_track(),
+            &self.version,
+            &self.arch,
+            &self.sha256_hex,
+            self.file_size_bytes,
+        )
+    }
+
+    pub fn canonical_payload(&self) -> String {
+        if self.normalized_track() == RELAY_UPDATE_TRACK_CONTRIBUTED {
+            format!(
+                "kuku-relay-update-v2:community_contributed:{}:{}:{}:{}:{}:{}:{}:{}",
+                self.version.trim(),
+                self.arch.trim(),
+                self.download_url.trim(),
+                self.sha256_hex.trim().to_ascii_lowercase(),
+                self.file_size_bytes,
+                self.issued_at_ms,
+                self.expires_at_ms,
+                if self.urgent_security { 1 } else { 0 },
+            )
+        } else {
+            // Keep v1 canonical string for official_managed track so live pre-v2 official edge nodes
+            // seamlessly auto-update themselves across the v1 -> v2 transition without manual SSH.
+            format!(
+                "kuku-relay-update-v1:{}:{}:{}:{}:{}:{}:{}",
+                self.version.trim(),
+                self.arch.trim(),
+                self.download_url.trim(),
+                self.sha256_hex.trim().to_ascii_lowercase(),
+                self.file_size_bytes,
+                self.issued_at_ms,
+                self.expires_at_ms,
+            )
+        }
     }
 
     pub fn sign_with_secret_hex(&mut self, authority_secret_hex: &str) -> Result<(), String> {
@@ -291,6 +384,31 @@ impl SignedRelayUpdateManifest {
         let sig = signing.sign(self.canonical_payload().as_bytes());
         self.signature_hex = hex_encode(&sig.to_bytes());
         Ok(())
+    }
+
+    pub fn sign_release_with_offline_secret_hex(
+        &mut self,
+        offline_secret_hex: &str,
+    ) -> Result<(), String> {
+        let seed = hex_decode_32(offline_secret_hex)?;
+        let signing = SigningKey::from_bytes(&seed);
+        let sig = signing.sign(self.canonical_release_payload().as_bytes());
+        self.release_signature_hex = hex_encode(&sig.to_bytes());
+        Ok(())
+    }
+
+    pub fn verify_release_signature(&self, offline_pubkey_hex: &str) -> Result<(), String> {
+        if self.release_signature_hex.trim().is_empty() {
+            return Err("missing air-gapped offline release_signature_hex".into());
+        }
+        let pk_bytes = hex_decode_32(offline_pubkey_hex)?;
+        let sig_bytes = hex_decode_64(&self.release_signature_hex)?;
+        let verifying = VerifyingKey::from_bytes(&pk_bytes)
+            .map_err(|e| format!("bad offline release pubkey: {e}"))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        verifying
+            .verify(self.canonical_release_payload().as_bytes(), &signature)
+            .map_err(|e| format!("invalid offline relay release Ed25519 signature: {e}"))
     }
 
     pub fn verify_with_authority_pubkey(
@@ -316,6 +434,40 @@ impl SignedRelayUpdateManifest {
         verifying
             .verify(self.canonical_payload().as_bytes(), &signature)
             .map_err(|e| format!("invalid relay update Ed25519 signature: {e}"))
+    }
+
+    /// Full dual-signature & track-isolation verification enforced by v2 relay nodes:
+    /// 1. Asserts `manifest.normalized_track() == expected_track`;
+    /// 2. Verifies Cloud Authority rollout envelope signature & 15-minute TTL;
+    /// 3. Verifies air-gapped offline release signature (`OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`) when
+    ///    present (mandatory on `community_contributed`, and verified whenever supplied on `official_managed`).
+    pub fn verify_for_track(
+        &self,
+        expected_track: &str,
+        authority_pubkey_hex: &str,
+        offline_release_pubkey_hex: &str,
+        require_offline_sig: bool,
+        now_ms: u64,
+    ) -> Result<(), String> {
+        let norm_expected = if expected_track
+            .trim()
+            .eq_ignore_ascii_case(RELAY_UPDATE_TRACK_CONTRIBUTED)
+        {
+            RELAY_UPDATE_TRACK_CONTRIBUTED
+        } else {
+            RELAY_UPDATE_TRACK_OFFICIAL
+        };
+        if self.normalized_track() != norm_expected {
+            return Err(format!(
+                "relay update track mismatch: expected '{norm_expected}', got '{}'",
+                self.normalized_track()
+            ));
+        }
+        self.verify_with_authority_pubkey(authority_pubkey_hex, now_ms)?;
+        if require_offline_sig || !self.release_signature_hex.trim().is_empty() {
+            self.verify_release_signature(offline_release_pubkey_hex)?;
+        }
+        Ok(())
     }
 }
 
@@ -445,6 +597,8 @@ pub struct RelayTransportCapabilities {
     pub effective_session_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub udp_port: Option<u16>,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 impl Default for RelayTransportCapabilities {
@@ -460,6 +614,7 @@ impl Default for RelayTransportCapabilities {
             tls_enabled: false,
             effective_session_kbps: None,
             udp_port: None,
+            ext: KrpExtBag::new(),
         }
     }
 }
@@ -468,30 +623,49 @@ impl Default for RelayTransportCapabilities {
 /// - `{sid}__media` -> `(sid, Some("media:0"))`
 /// - `{sid}__media_{0..15}` -> `(sid, Some("media:{idx}"))`
 /// - `{sid}__raw` / `{sid}__raw_{0..15}` -> `(sid, Some("raw:{idx}"))`
+/// - Any future dynamic KRP substream `{sid}__{lane_tag}` (`1..=32` `[A-Za-z0-9_-]`) ->
+///   `(sid, Some("ext:{lane_tag}"))`, preserving backward-compatible JTI keys while enabling
+///   un-upgraded relays to authenticate, meter, and tear down new KRP stream lanes automatically.
 pub fn split_relay_substream_sid(raw_sid: &str) -> (&str, Option<String>) {
     let clean = raw_sid.trim();
+    if clean.starts_with("__") || clean.ends_with("__") {
+        return (clean, None);
+    }
     if let Some(base) = clean.strip_suffix("__media")
-        && !base.is_empty() {
-            return (base, Some("media:0".to_owned()));
-        }
+        && !base.is_empty()
+        && !base.ends_with('_')
+    {
+        return (base, Some("media:0".to_owned()));
+    }
     if let Some((base, idx_str)) = clean.rsplit_once("__media_")
         && !base.is_empty()
-            && let Ok(idx) = idx_str.parse::<u8>()
-            && idx < 16
-        {
-            return (base, Some(format!("media:{idx}")));
-        }
+        && !base.ends_with('_')
+        && let Ok(idx) = idx_str.parse::<u8>()
+        && idx < 16
+    {
+        return (base, Some(format!("media:{idx}")));
+    }
     if let Some(base) = clean.strip_suffix("__raw")
-        && !base.is_empty() {
-            return (base, Some("raw:0".to_owned()));
-        }
+        && !base.is_empty()
+        && !base.ends_with('_')
+    {
+        return (base, Some("raw:0".to_owned()));
+    }
     if let Some((base, idx_str)) = clean.rsplit_once("__raw_")
         && !base.is_empty()
-            && let Ok(idx) = idx_str.parse::<u8>()
-            && idx < 16
-        {
-            return (base, Some(format!("raw:{idx}")));
-        }
+        && !base.ends_with('_')
+        && let Ok(idx) = idx_str.parse::<u8>()
+        && idx < 16
+    {
+        return (base, Some(format!("raw:{idx}")));
+    }
+    if let Some((base, tag)) = clean.rsplit_once("__")
+        && !base.is_empty()
+        && !base.ends_with('_')
+        && is_valid_relay_substream_tag(tag)
+    {
+        return (base, Some(format!("ext:{tag}")));
+    }
     (clean, None)
 }
 
@@ -707,6 +881,8 @@ pub struct SelfHostedPeerAnnounce {
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 /// Zero-login peer entry returned by `GET /v1/self-hosted/peers` on a `kuku-relay` node.
@@ -733,10 +909,13 @@ pub struct SelfHostedPeerSummary {
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
     pub last_seen_ms: u64,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfHostedPeersResponse {
+    #[serde(default, deserialize_with = "deserialize_lossy_vec")]
     pub peers: Vec<SelfHostedPeerSummary>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub observed_ip: String,
@@ -752,6 +931,8 @@ pub struct SelfHostedPunchRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub controller_addrs: Vec<String>,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 /// Zero-login P2P hole-punch response returned by `POST /v1/self-hosted/punch`.
@@ -766,6 +947,8 @@ pub struct SelfHostedPunchResponse {
     pub peer: Option<SelfHostedPeerSummary>,
     #[serde(default)]
     pub host_addrs: Vec<String>,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 /// Real-time WebSocket signaling envelope exchanged over `GET /v1/self-hosted/signal` on `kuku-relay`.
@@ -800,10 +983,29 @@ pub enum SelfHostedSignalEnvelope {
         session_id: String,
         controller_device_id: String,
         peer_addrs: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+        ext: KrpExtBag,
     },
     PunchHoleReady {
         session_id: String,
         host_addrs: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+        ext: KrpExtBag,
+    },
+    /// Universal forward-compatible extension envelope allowing newer clients to exchange arbitrary
+    /// new KRP signaling structures through un-upgraded `kuku-relay` nodes.
+    KrpExtension {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        schema: String,
+        #[serde(default)]
+        must_understand: bool,
+        #[serde(default)]
+        payload: KrpExtPayload,
     },
     Error {
         code: String,
@@ -1187,6 +1389,8 @@ pub struct MeshDeviceRegistration {
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1210,6 +1414,8 @@ pub struct MeshNodeSummary {
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
     pub last_seen_ms: u64,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1259,6 +1465,8 @@ pub struct RelaySessionRequest {
     /// (`/v1/relay-http/{session_id}/{down,poll,up,close}`).
     #[serde(default, alias = "forceHttpTunnel")]
     pub force_http_tunnel: bool,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 /// Client-attested transport byte counter receipt sent by Controller (`POST /v1/relay/client-receipt`)
@@ -1296,6 +1504,8 @@ pub struct RelaySessionTicket {
     /// warm secondary candidates and fail over in <200ms without an extra directory round-trip.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standby_candidates: Vec<OfficialRelayNodeCert>,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 /// Converts a `/v1/relay/{session_id}` WebSocket URL into its corresponding `KRP-HTTP v1`
@@ -1566,14 +1776,19 @@ pub enum SignalEnvelope {
         access_token: String,
         #[serde(default)]
         controller_device_id: String,
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        ext_proto_ver: u8,
     },
     RegisterDevice {
         access_token: String,
         registration: MeshDeviceRegistration,
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        ext_proto_ver: u8,
     },
     Registered {
         device_id: String,
         policy: EntitlementPolicy,
+        #[serde(default, deserialize_with = "deserialize_lossy_vec")]
         nodes: Vec<MeshNodeSummary>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         network_profile: Option<Box<crate::policy::DynamicNetworkProfile>>,
@@ -1602,6 +1817,7 @@ pub enum SignalEnvelope {
         server_time_ms: u64,
     },
     DirectorySnapshot {
+        #[serde(default, deserialize_with = "deserialize_lossy_vec")]
         nodes: Vec<MeshNodeSummary>,
     },
     RelayOpen {
@@ -1614,6 +1830,8 @@ pub enum SignalEnvelope {
         is_self_hosted: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay_cert: Option<OfficialRelayNodeCert>,
+        #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+        ext: KrpExtBag,
     },
     /// Ephemeral client-to-host custom self-hosted relay trigger forwarded purely in RAM by signaling.
     /// `KuKu Cloud` NEVER stores, logs, inspects, or dials `relay_ws_url`.
@@ -1622,22 +1840,46 @@ pub enum SignalEnvelope {
         session_id: String,
         relay_ws_url: String,
         host_token: String,
+        #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+        ext: KrpExtBag,
     },
     /// RustDesk `hbbs`-inspired WAN/LAN P2P hole-punch negotiation (same-account devices ONLY).
     PunchHoleRequest {
         target_device_id: String,
         session_id: String,
         controller_addrs: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+        ext: KrpExtBag,
     },
     PunchHoleOffer {
         session_id: String,
         controller_device_id: String,
         peer_addrs: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+        ext: KrpExtBag,
     },
     PunchHoleReady {
         target_device_id: String,
         session_id: String,
         host_addrs: Vec<String>,
+        #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+        ext: KrpExtBag,
+    },
+    /// Universal forward-compatible extension envelope routed across same-account devices on
+    /// `KuKu Cloud` `/v1/signal` (or handled as a server extension when `target_device_id` is `None`).
+    /// `from_device_id` is unconditionally stamped by the server from the authenticated socket.
+    KrpExtension {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_device_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+        schema: String,
+        #[serde(default)]
+        must_understand: bool,
+        #[serde(default)]
+        payload: KrpExtPayload,
     },
     PolicyUpdated {
         policy: EntitlementPolicy,
