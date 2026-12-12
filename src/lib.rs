@@ -1145,7 +1145,8 @@ pub enum KrpRpcRequest {
         target_id: String,
     },
     /// Switches the controlled host's physical/virtual display resolution (`0, 0` = restore original).
-    /// Host automatically restores original resolution when the last remote controller disconnects.
+    /// Unless `permanent` is `true`, the host automatically restores original resolution when the last
+    /// remote controller disconnects.
     SetDisplayResolution {
         target_id: String,
         width: u32,
@@ -1154,6 +1155,10 @@ pub enum KrpRpcRequest {
         /// Retina/HiDPI scaling, `Some(false)` = disable HiDPI / `1x` Low-DPI).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hi_dpi: Option<bool>,
+        /// When `true`, writes the display resolution permanently to the controlled OS display configuration
+        /// and omits session-disconnect rollback (`restore_all_display_resolutions` will not revert it).
+        #[serde(default, skip_serializing_if = "is_false")]
+        permanent: bool,
     },
     /// Dynamically creates an extended virtual display on the controlled desktop host.
     CreateVirtualDisplay {
@@ -1419,6 +1424,11 @@ pub struct DisplayResolutionOption {
     /// Whether an unscaled `1x` Low-DPI mode is available at `(width, height)`.
     #[serde(default)]
     pub has_lo_dpi: bool,
+}
+
+#[inline]
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// Full display mode and HiDPI scaling snapshot for a controlled monitor (`ListDisplayModes`).
@@ -2400,7 +2410,7 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_profile.client_prefs_json, None);
 
-        // Legacy `SetDisplayResolution` without `hi_dpi` defaults to `None` (Auto HiDPI)
+        // Legacy `SetDisplayResolution` without `hi_dpi` or `permanent` defaults cleanly
         let legacy_set_res: KrpRpcRequest = serde_json::from_value(serde_json::json!({
             "method": "set_display_resolution",
             "params": {
@@ -2416,13 +2426,35 @@ mod tests {
                 width,
                 height,
                 hi_dpi,
+                permanent,
             } => {
                 assert_eq!(target_id, "display-0");
                 assert_eq!((width, height), (1920, 1080));
                 assert_eq!(hi_dpi, None);
+                assert!(!permanent);
             }
             other => panic!("expected SetDisplayResolution, got {other:?}"),
         }
+
+        // Permanent `SetDisplayResolution` round-trips `permanent: true`, while `permanent: false` omits key
+        let perm_req = KrpRpcRequest::SetDisplayResolution {
+            target_id: "display-0".into(),
+            width: 2560,
+            height: 1440,
+            hi_dpi: Some(true),
+            permanent: true,
+        };
+        let perm_val = serde_json::to_value(&perm_req).unwrap();
+        assert_eq!(perm_val["params"]["permanent"], serde_json::json!(true));
+        let temp_req = KrpRpcRequest::SetDisplayResolution {
+            target_id: "display-0".into(),
+            width: 1920,
+            height: 1080,
+            hi_dpi: None,
+            permanent: false,
+        };
+        let temp_val = serde_json::to_value(&temp_req).unwrap();
+        assert!(temp_val["params"].get("permanent").is_none());
 
         // Legacy `DisplayModes` without `current_hi_dpi` / `supports_hi_dpi` / `has_hi_dpi` deserializes cleanly
         let legacy_modes: KrpRpcMessage = serde_json::from_value(serde_json::json!({
