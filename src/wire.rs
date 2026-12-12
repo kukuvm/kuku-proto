@@ -28,6 +28,10 @@ pub const OP_CURSOR_SHAPE_SYNC: u8 = 0x08;
 pub const OP_INPUT_ACK: u8 = 0x09;
 /// Upstream unconditional modifier & pointer button release packet (`ReleaseAllModifiers`).
 pub const OP_INPUT_RELEASE_ALL: u8 = 0x0A;
+/// Upstream multi-touch trackpad gesture packet (`Magnify`, `Rotate`, `SmartMagnify`, 3/4-finger workspace gestures).
+pub const OP_INPUT_TRACKPAD_GESTURE: u8 = 0x0B;
+/// Upstream per-window input target binding packet (`[0x0C, len, target_id_utf8...]`, `1..=128` bytes).
+pub const OP_INPUT_TARGET_BIND: u8 = 0x0C;
 /// Downstream video frame packet (`ch-video`).
 pub const OP_VIDEO_FRAME: u8 = 0x10;
 /// Upstream video frame acknowledgement & keyframe request (`ch-video` QoS feedback).
@@ -68,6 +72,7 @@ pub const VIDEO_ACK_EXT_LEN: usize = 12;
 pub const QOS_TELEMETRY_LEN: usize = 12;
 pub const CURSOR_SHAPE_LEN: usize = 7;
 pub const INPUT_ACK_LEN: usize = 8;
+pub const TRACKPAD_GESTURE_LEN: usize = 11;
 pub const TERM_DATA_HEADER_LEN: usize = 11;
 pub const TERM_RESIZE_LEN: usize = 11;
 pub const TERM_ACK_LEN: usize = 15;
@@ -313,6 +318,160 @@ pub const HID_LOCK_FLAG_CAPS_ON: u8 = 0x02;
 pub const HID_LOCK_FLAG_NUM_SYNC: u8 = 0x04;
 pub const HID_LOCK_FLAG_NUM_ON: u8 = 0x08;
 
+/// Optional 11th-byte trackpad scroll gesture & momentum phase codes on `OP_INPUT_WHEEL_SCROLL`
+/// (`KrpInputPacket::WheelScroll::phase_flags`: low nibble = finger scroll phase, high nibble = inertial momentum phase).
+/// Preserves 10-byte legacy wire compatibility when `phase_flags == 0`.
+pub const WHEEL_PHASE_NONE: u8 = 0;
+pub const WHEEL_PHASE_BEGAN: u8 = 1;
+pub const WHEEL_PHASE_CHANGED: u8 = 2;
+pub const WHEEL_PHASE_ENDED: u8 = 3;
+pub const WHEEL_PHASE_CANCELLED: u8 = 4;
+pub const WHEEL_PHASE_MAY_BEGIN: u8 = 5;
+
+pub const WHEEL_MOMENTUM_NONE: u8 = 0;
+pub const WHEEL_MOMENTUM_BEGIN: u8 = 1;
+pub const WHEEL_MOMENTUM_CONTINUE: u8 = 2;
+pub const WHEEL_MOMENTUM_END: u8 = 3;
+
+/// Packs `(scroll_phase, momentum_phase)` into the compact 1-byte `WheelScroll::phase_flags`.
+#[inline]
+pub const fn pack_wheel_phase_flags(scroll_phase: u8, momentum_phase: u8) -> u8 {
+    (scroll_phase & 0x0F) | ((momentum_phase & 0x0F) << 4)
+}
+
+/// Unpacks `(scroll_phase, momentum_phase)` from `WheelScroll::phase_flags`.
+#[inline]
+pub const fn unpack_wheel_phase_flags(phase_flags: u8) -> (u8, u8) {
+    (phase_flags & 0x0F, (phase_flags >> 4) & 0x0F)
+}
+
+/// Multi-touch trackpad gesture semantic kind (`OP_INPUT_TRACKPAD_GESTURE = 0x0B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackpadGestureKind {
+    /// Two-finger pinch zoom (`value` = incremental magnification delta, e.g. `+0.04` zoom in, `-0.04` zoom out).
+    Magnify = 1,
+    /// Two-finger rotate (`value` = incremental rotation angle in degrees).
+    Rotate = 2,
+    /// Two-finger double-tap smart zoom.
+    SmartMagnify = 3,
+    /// Directional app swipe navigation (`value` = `dx`, `aux_value` = `dy`).
+    SwipeNav = 4,
+    /// Three/four-finger swipe up (`Mission Control` on macOS, `Win+Tab` on Windows, `Recents` on Android).
+    MissionControl = 5,
+    /// Three/four-finger swipe down (`App Exposé` on macOS, window overview on Windows/Linux).
+    AppExpose = 6,
+    /// Three/four-finger swipe left/right (`value < 0`: previous Space/Desktop, `value > 0`: next Space/Desktop).
+    SwitchSpace = 7,
+    /// Four-finger pinch in (`Launchpad` on macOS, Start Menu on Windows, Activities on Linux).
+    Launchpad = 8,
+    /// Four-finger spread out (`Show Desktop` on macOS/Windows/Linux).
+    ShowDesktop = 9,
+    /// Force Touch deep press / three-finger tap (`Look Up` / `Quick Look` on macOS).
+    LookupQuickLook = 10,
+}
+
+impl TrackpadGestureKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Magnify),
+            2 => Some(Self::Rotate),
+            3 => Some(Self::SmartMagnify),
+            4 => Some(Self::SwipeNav),
+            5 => Some(Self::MissionControl),
+            6 => Some(Self::AppExpose),
+            7 => Some(Self::SwitchSpace),
+            8 => Some(Self::Launchpad),
+            9 => Some(Self::ShowDesktop),
+            10 => Some(Self::LookupQuickLook),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "magnify" | "pinch" => Some(Self::Magnify),
+            "rotate" => Some(Self::Rotate),
+            "smart_magnify" | "smartmagnify" => Some(Self::SmartMagnify),
+            "swipe_nav" | "swipenav" | "swipe" => Some(Self::SwipeNav),
+            "mission_control" | "missioncontrol" => Some(Self::MissionControl),
+            "app_expose" | "appexpose" => Some(Self::AppExpose),
+            "switch_space" | "switchspace" => Some(Self::SwitchSpace),
+            "launchpad" => Some(Self::Launchpad),
+            "show_desktop" | "showdesktop" => Some(Self::ShowDesktop),
+            "lookup_quicklook" | "lookup" | "force_touch" => Some(Self::LookupQuickLook),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Magnify => "magnify",
+            Self::Rotate => "rotate",
+            Self::SmartMagnify => "smart_magnify",
+            Self::SwipeNav => "swipe_nav",
+            Self::MissionControl => "mission_control",
+            Self::AppExpose => "app_expose",
+            Self::SwitchSpace => "switch_space",
+            Self::Launchpad => "launchpad",
+            Self::ShowDesktop => "show_desktop",
+            Self::LookupQuickLook => "lookup_quicklook",
+        }
+    }
+}
+
+/// Continuous or discrete lifecycle phase for a [`TrackpadGestureKind`] packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackpadGesturePhase {
+    #[default]
+    None = 0,
+    Began = 1,
+    Changed = 2,
+    Ended = 3,
+    Cancelled = 4,
+    MayBegin = 5,
+}
+
+impl TrackpadGesturePhase {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Began),
+            2 => Some(Self::Changed),
+            3 => Some(Self::Ended),
+            4 => Some(Self::Cancelled),
+            5 => Some(Self::MayBegin),
+            _ => None,
+        }
+    }
+
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "instant" => Some(Self::None),
+            "began" | "begin" | "start" => Some(Self::Began),
+            "changed" | "change" | "move" => Some(Self::Changed),
+            "ended" | "end" => Some(Self::Ended),
+            "cancelled" | "canceled" | "cancel" => Some(Self::Cancelled),
+            "may_begin" | "maybegin" => Some(Self::MayBegin),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Began => "began",
+            Self::Changed => "changed",
+            Self::Ended => "ended",
+            Self::Cancelled => "cancelled",
+            Self::MayBegin => "may_begin",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum KrpInputPacket {
     Multitouch {
@@ -336,21 +495,33 @@ pub enum KrpInputPacket {
         lt: u16,
         rt: u16,
     },
-    /// Reserved desktop pointer packet (`mode`: `false` = absolute, `true` = relative delta).
+    /// Desktop pointer packet (`mode`: `false` = absolute, `true` = relative delta).
     PointerMouse {
         relative: bool,
         buttons: u8,
         x_or_dx: i32,
         y_or_dy: i32,
     },
-    /// Reserved desktop scroll packet.
+    /// Desktop / trackpad scroll packet with optional 11th-byte gesture & momentum phase flags.
     WheelScroll {
         line_units: bool,
         dx: f32,
         dy: f32,
+        phase_flags: u8,
     },
     /// Unconditionally releases all held keyboard modifiers (`Ctrl`/`Shift`/`Alt`/`Meta`) and mouse buttons on the host.
     ReleaseAll,
+    /// Native multi-touch trackpad gesture packet (`OP_INPUT_TRACKPAD_GESTURE = 0x0B`, 11 bytes).
+    TrackpadGesture {
+        kind: TrackpadGestureKind,
+        phase: TrackpadGesturePhase,
+        value: f32,
+        aux_value: f32,
+    },
+    /// Binds subsequent `ch-input` packets on this session to `target_id` (`OP_INPUT_TARGET_BIND = 0x0C`).
+    TargetBind {
+        target_id: String,
+    },
 }
 
 impl KrpInputPacket {
@@ -430,15 +601,46 @@ impl KrpInputPacket {
                 buf.extend_from_slice(&y_or_dy.to_le_bytes());
                 buf
             }
-            Self::WheelScroll { line_units, dx, dy } => {
-                let mut buf = Vec::with_capacity(10);
+            Self::WheelScroll {
+                line_units,
+                dx,
+                dy,
+                phase_flags,
+            } => {
+                let mut buf = Vec::with_capacity(if *phase_flags != 0 { 11 } else { 10 });
                 buf.push(OP_INPUT_WHEEL_SCROLL);
                 buf.push(u8::from(*line_units));
                 buf.extend_from_slice(&dx.to_le_bytes());
                 buf.extend_from_slice(&dy.to_le_bytes());
+                if *phase_flags != 0 {
+                    buf.push(*phase_flags);
+                }
                 buf
             }
             Self::ReleaseAll => vec![OP_INPUT_RELEASE_ALL],
+            Self::TrackpadGesture {
+                kind,
+                phase,
+                value,
+                aux_value,
+            } => {
+                let mut buf = Vec::with_capacity(TRACKPAD_GESTURE_LEN);
+                buf.push(OP_INPUT_TRACKPAD_GESTURE);
+                buf.push(*kind as u8);
+                buf.push(*phase as u8);
+                buf.extend_from_slice(&value.to_le_bytes());
+                buf.extend_from_slice(&aux_value.to_le_bytes());
+                buf
+            }
+            Self::TargetBind { target_id } => {
+                let bytes = target_id.as_bytes();
+                let len = bytes.len().min(u8::MAX as usize);
+                let mut buf = Vec::with_capacity(2 + len);
+                buf.push(OP_INPUT_TARGET_BIND);
+                buf.push(len as u8);
+                buf.extend_from_slice(&bytes[..len]);
+                buf
+            }
         }
     }
 
@@ -541,9 +743,59 @@ impl KrpInputPacket {
                     line_units: rest[0] != 0,
                     dx: f32::from_le_bytes([rest[1], rest[2], rest[3], rest[4]]),
                     dy: f32::from_le_bytes([rest[5], rest[6], rest[7], rest[8]]),
+                    phase_flags: rest.get(9).copied().unwrap_or(0),
                 })
             }
             OP_INPUT_RELEASE_ALL => Ok(Self::ReleaseAll),
+            OP_INPUT_TRACKPAD_GESTURE => {
+                if rest.len() < 10 {
+                    return Err(KrpError::InvalidWirePacket(
+                        "truncated trackpad gesture packet".into(),
+                    ));
+                }
+                let kind = TrackpadGestureKind::from_u8(rest[0]).ok_or_else(|| {
+                    KrpError::InvalidWirePacket(format!(
+                        "unknown trackpad gesture kind {}",
+                        rest[0]
+                    ))
+                })?;
+                let phase = TrackpadGesturePhase::from_u8(rest[1]).ok_or_else(|| {
+                    KrpError::InvalidWirePacket(format!(
+                        "unknown trackpad gesture phase {}",
+                        rest[1]
+                    ))
+                })?;
+                Ok(Self::TrackpadGesture {
+                    kind,
+                    phase,
+                    value: f32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]),
+                    aux_value: f32::from_le_bytes([rest[6], rest[7], rest[8], rest[9]]),
+                })
+            }
+            OP_INPUT_TARGET_BIND => {
+                let Some((&raw_len, body)) = rest.split_first() else {
+                    return Err(KrpError::InvalidWirePacket(
+                        "truncated target bind header".into(),
+                    ));
+                };
+                let len = usize::from(raw_len);
+                if len == 0 || len > 128 {
+                    return Err(KrpError::InvalidWirePacket(format!(
+                        "invalid target bind length {len} (must be 1..=128 bytes)"
+                    )));
+                }
+                if body.len() < len {
+                    return Err(KrpError::InvalidWirePacket(
+                        "truncated target bind body".into(),
+                    ));
+                }
+                let target_id = std::str::from_utf8(&body[..len])
+                    .map_err(|_| {
+                        KrpError::InvalidWirePacket("invalid UTF-8 in target bind".into())
+                    })?
+                    .to_owned();
+                Ok(Self::TargetBind { target_id })
+            }
             other => Err(KrpError::InvalidWirePacket(format!(
                 "unsupported input opcode 0x{other:02x}"
             ))),
@@ -1530,5 +1782,107 @@ mod wire_lock_flag_tests {
         assert_eq!(def.shape.as_css_cursor(), "default");
         let raw = def.encode();
         assert_eq!(CursorShapeSync::decode(&raw).unwrap(), def);
+    }
+
+    #[test]
+    fn wheel_scroll_preserves_10_byte_legacy_layout_and_roundtrips_11_byte_phase_flags() {
+        let legacy = KrpInputPacket::WheelScroll {
+            line_units: false,
+            dx: 12.25,
+            dy: -48.5,
+            phase_flags: 0,
+        };
+        let enc10 = legacy.encode();
+        assert_eq!(enc10.len(), 10, "zero phase_flags must stay 10 bytes");
+        assert_eq!(KrpInputPacket::decode(&enc10).unwrap(), legacy);
+
+        let flags = pack_wheel_phase_flags(WHEEL_PHASE_CHANGED, WHEEL_MOMENTUM_CONTINUE);
+        assert_eq!(
+            unpack_wheel_phase_flags(flags),
+            (WHEEL_PHASE_CHANGED, WHEEL_MOMENTUM_CONTINUE)
+        );
+        let phased = KrpInputPacket::WheelScroll {
+            line_units: false,
+            dx: 0.0,
+            dy: -6.5,
+            phase_flags: flags,
+        };
+        let enc11 = phased.encode();
+        assert_eq!(enc11.len(), 11, "non-zero phase_flags must emit 11th byte");
+        assert_eq!(KrpInputPacket::decode(&enc11).unwrap(), phased);
+    }
+
+    #[test]
+    fn trackpad_gesture_packet_roundtrips_all_kinds_and_phases() {
+        let pinch = KrpInputPacket::TrackpadGesture {
+            kind: TrackpadGestureKind::Magnify,
+            phase: TrackpadGesturePhase::Changed,
+            value: 0.085,
+            aux_value: 0.0,
+        };
+        let enc = pinch.encode();
+        assert_eq!(enc.len(), TRACKPAD_GESTURE_LEN);
+        assert_eq!(KrpInputPacket::decode(&enc).unwrap(), pinch);
+
+        let space = KrpInputPacket::TrackpadGesture {
+            kind: TrackpadGestureKind::SwitchSpace,
+            phase: TrackpadGesturePhase::None,
+            value: -1.0,
+            aux_value: 0.0,
+        };
+        assert_eq!(KrpInputPacket::decode(&space.encode()).unwrap(), space);
+        assert_eq!(
+            TrackpadGestureKind::from_str_name("mission_control"),
+            Some(TrackpadGestureKind::MissionControl)
+        );
+        assert_eq!(
+            TrackpadGesturePhase::from_str_name("began"),
+            Some(TrackpadGesturePhase::Began)
+        );
+    }
+
+    #[test]
+    fn target_bind_packet_roundtrips_and_rejects_empty_oversized_or_invalid_utf8() {
+        let bind = KrpInputPacket::TargetBind {
+            target_id: "display-1".into(),
+        };
+        let enc = bind.encode();
+        assert_eq!(enc[0], OP_INPUT_TARGET_BIND);
+        assert_eq!(enc[1] as usize, "display-1".len());
+        assert_eq!(&enc[2..], b"display-1");
+        assert_eq!(KrpInputPacket::decode(&enc).unwrap(), bind);
+
+        let max_bind = KrpInputPacket::TargetBind {
+            target_id: "d".repeat(128),
+        };
+        assert_eq!(
+            KrpInputPacket::decode(&max_bind.encode()).unwrap(),
+            max_bind
+        );
+
+        // Empty (0 bytes), missing length header, >128 bytes, truncated body, and invalid UTF-8 must fail cleanly
+        assert!(matches!(
+            KrpInputPacket::decode(&[OP_INPUT_TARGET_BIND]),
+            Err(KrpError::InvalidWirePacket(_))
+        ));
+        assert!(matches!(
+            KrpInputPacket::decode(&[OP_INPUT_TARGET_BIND, 0]),
+            Err(KrpError::InvalidWirePacket(_))
+        ));
+        let over_128 = KrpInputPacket::TargetBind {
+            target_id: "x".repeat(129),
+        };
+        assert!(matches!(
+            KrpInputPacket::decode(&over_128.encode()),
+            Err(KrpError::InvalidWirePacket(_))
+        ));
+        assert!(matches!(
+            KrpInputPacket::decode(&[OP_INPUT_TARGET_BIND, 5, b'a', b'b']),
+            Err(KrpError::InvalidWirePacket(_))
+        ));
+        assert!(matches!(
+            KrpInputPacket::decode(&[OP_INPUT_TARGET_BIND, 2, 0xff, 0xfe]),
+            Err(KrpError::InvalidWirePacket(_))
+        ));
     }
 }

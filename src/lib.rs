@@ -81,20 +81,26 @@ pub use wire::{
     MAX_TERM_DATA_CHUNK, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME,
     OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK,
     OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION,
-    OP_INPUT_POINTER_MOUSE, OP_INPUT_RELEASE_ALL, OP_INPUT_TEXT_COMMIT, OP_INPUT_WHEEL_SCROLL,
+    OP_INPUT_POINTER_MOUSE, OP_INPUT_RELEASE_ALL, OP_INPUT_TARGET_BIND, OP_INPUT_TEXT_COMMIT,
+    OP_INPUT_TRACKPAD_GESTURE, OP_INPUT_WHEEL_SCROLL,
     OP_QOS_TELEMETRY,
     OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_TUNNEL_ACK, OP_TUNNEL_CLOSE,
     OP_TUNNEL_DATA, OP_VIDEO_ACK, OP_VIDEO_FRAME,
     QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE,
     QOS_TELEMETRY_LEN, QosPipelineTelemetry, SessionLifecycleState, TERM_ACK_LEN,
-    TERM_DATA_HEADER_LEN, TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TUNNEL_ACK_LEN,
+    TERM_DATA_HEADER_LEN, TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TRACKPAD_GESTURE_LEN, TUNNEL_ACK_LEN,
     TUNNEL_CLOSE_FLAG_EOF, TUNNEL_CLOSE_FLAG_RST, TUNNEL_CLOSE_LEN, TUNNEL_DATA_HEADER_LEN,
     TermAckPacket, TermResizePacket,
-    TermSignalCode, TermSignalPacket, TunnelAckPacket, TunnelClosePacket, VIDEO_ACK_EXT_LEN,
+    TermSignalCode, TermSignalPacket, TrackpadGestureKind, TrackpadGesturePhase, TunnelAckPacket,
+    TunnelClosePacket, VIDEO_ACK_EXT_LEN,
     VIDEO_ACK_FLAG_FEC_RECOVERED,
     VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN, VIDEO_HEADER_LEN,
-    VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_audio_frame_to_interleaved_i16,
+    VideoFrameAck, VideoFrameCodec, VideoFrameHeader, WHEEL_MOMENTUM_BEGIN,
+    WHEEL_MOMENTUM_CONTINUE, WHEEL_MOMENTUM_END, WHEEL_MOMENTUM_NONE, WHEEL_PHASE_BEGAN,
+    WHEEL_PHASE_CANCELLED, WHEEL_PHASE_CHANGED, WHEEL_PHASE_ENDED, WHEEL_PHASE_MAY_BEGIN,
+    WHEEL_PHASE_NONE, decode_audio_frame_to_interleaved_i16,
     decode_term_data, decode_tunnel_data, encode_term_data, encode_tunnel_data,
+    pack_wheel_phase_flags, unpack_wheel_phase_flags,
 };
 
 pub const KRP_PROTOCOL_VERSION: u32 = 1;
@@ -210,6 +216,8 @@ pub struct InputCapabilities {
     pub gamepad: bool,
     pub relative_mouse: bool,
     pub cursor_shape_sync: bool,
+    #[serde(default)]
+    pub trackpad_gestures: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +253,8 @@ pub struct DesktopTargetCapabilities {
     pub virtual_display_ready: Option<bool>,
     #[serde(default)]
     pub supports_power_control: bool,
+    #[serde(default)]
+    pub supports_multi_display_streams: bool,
 }
 
 /// OS-resolved user directory paths advertised by a controlled host (`SHGetKnownFolderPath` on Windows,
@@ -434,6 +444,7 @@ impl TargetCapabilities {
                 gamepad: true,
                 relative_mouse: false,
                 cursor_shape_sync: false,
+                trackpad_gestures: true,
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
@@ -488,6 +499,7 @@ impl TargetCapabilities {
                 gamepad: true,
                 relative_mouse: false,
                 cursor_shape_sync: false,
+                trackpad_gestures: true,
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
@@ -539,6 +551,7 @@ impl TargetCapabilities {
                 gamepad: false,
                 relative_mouse: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
                 cursor_shape_sync: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
+                trackpad_gestures: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
@@ -570,6 +583,7 @@ impl TargetCapabilities {
                         | RemoteNodeKind::MacOsDesktop
                         | RemoteNodeKind::LinuxDesktop
                 ),
+                supports_multi_display_streams: true,
             }),
             terminal: Some(TerminalTargetCapabilities::for_node_kind(kind, "user_home")),
             mcp: Some(McpTargetCapabilities {
@@ -595,6 +609,7 @@ impl TargetCapabilities {
                 gamepad: false,
                 relative_mouse: false,
                 cursor_shape_sync: false,
+                trackpad_gestures: false,
             },
             transfer: TransferCapabilities {
                 clipboard_sync: false,
@@ -643,6 +658,7 @@ impl TargetCapabilities {
                 gamepad: false,
                 relative_mouse: false,
                 cursor_shape_sync: false,
+                trackpad_gestures: false,
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
@@ -683,6 +699,7 @@ impl TargetCapabilities {
                 gamepad: false,
                 relative_mouse: input_injection_granted,
                 cursor_shape_sync: input_injection_granted,
+                trackpad_gestures: input_injection_granted,
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
@@ -698,6 +715,7 @@ impl TargetCapabilities {
                 supports_hide_host_cursor: false,
                 virtual_display_ready: None,
                 supports_power_control: false,
+                supports_multi_display_streams: true,
             }),
             terminal: None,
             mcp: None,
@@ -948,8 +966,15 @@ pub enum KrpRpcRequest {
         /// compatibility with legacy clients.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         accepted_codecs: Vec<VideoFrameCodec>,
+        /// Optional concurrent multi-display stream slot (`None` or `Some(0)` = primary slot `0`;
+        /// `Some(1..=15)` = secondary display stream tagged with `VideoFrameHeader.source_id = slot`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_slot: Option<u16>,
     },
     UnsubscribeStream,
+    UnsubscribeStreamSlot {
+        stream_slot: u16,
+    },
     ListApps {
         target_id: String,
     },
@@ -1782,6 +1807,7 @@ mod tests {
             line_units: false,
             dx: -12.5,
             dy: 48.0,
+            phase_flags: 0,
         };
         assert_eq!(KrpInputPacket::decode(&wheel.encode()).unwrap(), wheel);
 
@@ -2261,9 +2287,90 @@ mod tests {
         }))
         .unwrap();
         assert!(!legacy_caps.supports_power_control);
+        assert!(!legacy_caps.supports_multi_display_streams);
 
         let new_caps = TargetCapabilities::for_desktop_host(RemoteNodeKind::WindowsDesktop, 1, 144);
         assert!(new_caps.desktop.as_ref().unwrap().supports_power_control);
+        assert!(
+            new_caps
+                .desktop
+                .as_ref()
+                .unwrap()
+                .supports_multi_display_streams
+        );
+        let hm_caps = TargetCapabilities::for_harmonyos_desktop(2, 120, true);
+        assert!(
+            hm_caps
+                .desktop
+                .as_ref()
+                .unwrap()
+                .supports_multi_display_streams
+        );
+
+        let legacy_sub: KrpRpcRequest = serde_json::from_value(serde_json::json!({
+            "method": "subscribe_stream",
+            "params": {
+                "target_id": "display-0",
+                "max_fps": 60
+            }
+        }))
+        .unwrap();
+        match legacy_sub {
+            KrpRpcRequest::SubscribeStream {
+                target_id,
+                max_fps,
+                accepted_codecs,
+                stream_slot,
+            } => {
+                assert_eq!(target_id, "display-0");
+                assert_eq!(max_fps, 60);
+                assert!(accepted_codecs.is_empty());
+                assert_eq!(stream_slot, None);
+            }
+            other => panic!("expected SubscribeStream, got {other:?}"),
+        }
+
+        let primary_sub_json = serde_json::to_string(&KrpRpcRequest::SubscribeStream {
+            target_id: "display-0".into(),
+            max_fps: 60,
+            accepted_codecs: Vec::new(),
+            stream_slot: None,
+        })
+        .unwrap();
+        assert!(
+            !primary_sub_json.contains("stream_slot"),
+            "None stream_slot must be omitted on wire for legacy host compatibility"
+        );
+
+        let slot_sub = KrpRpcRequest::SubscribeStream {
+            target_id: "display-1".into(),
+            max_fps: 120,
+            accepted_codecs: vec![VideoFrameCodec::H264AnnexB],
+            stream_slot: Some(2),
+        };
+        let slot_sub_json = serde_json::to_string(&slot_sub).unwrap();
+        assert!(slot_sub_json.contains("\"stream_slot\":2"));
+        match serde_json::from_str::<KrpRpcRequest>(&slot_sub_json).unwrap() {
+            KrpRpcRequest::SubscribeStream {
+                target_id,
+                stream_slot,
+                ..
+            } => {
+                assert_eq!(target_id, "display-1");
+                assert_eq!(stream_slot, Some(2));
+            }
+            other => panic!("expected SubscribeStream, got {other:?}"),
+        }
+
+        let unsub_slot = KrpRpcRequest::UnsubscribeStreamSlot { stream_slot: 2 };
+        let unsub_json = serde_json::to_string(&unsub_slot).unwrap();
+        assert!(unsub_json.contains("unsubscribe_stream_slot"));
+        match serde_json::from_str::<KrpRpcRequest>(&unsub_json).unwrap() {
+            KrpRpcRequest::UnsubscribeStreamSlot { stream_slot } => {
+                assert_eq!(stream_slot, 2);
+            }
+            other => panic!("expected UnsubscribeStreamSlot, got {other:?}"),
+        }
 
         let legacy_telemetry: RemoteSystemTelemetry = serde_json::from_value(serde_json::json!({
             "os_name": "Windows",
