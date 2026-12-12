@@ -443,6 +443,8 @@ pub struct RelayTransportCapabilities {
     pub tls_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_session_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_port: Option<u16>,
 }
 
 impl Default for RelayTransportCapabilities {
@@ -457,6 +459,7 @@ impl Default for RelayTransportCapabilities {
             supports_http_tunnel: true,
             tls_enabled: false,
             effective_session_kbps: None,
+            udp_port: None,
         }
     }
 }

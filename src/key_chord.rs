@@ -212,7 +212,18 @@ pub fn parse_base_hid_key(raw: &str) -> Option<(u16, u8, &'static str)> {
         "kp_9" | "numpad9" | "numpad_9" => (0x61, 0, "kp_9"),
         "kp_0" | "numpad0" | "numpad_0" => (0x62, 0, "kp_0"),
         "kp_decimal" | "numpad_decimal" | "numpaddecimal" => (0x63, 0, "kp_decimal"),
+        "kp_equal" | "numpad_equal" | "numpadequal" => (0x67, 0, "kp_equal"),
         "context_menu" | "contextmenu" | "apps" | "application" => (0x65, 0, "context_menu"),
+        "volume_mute" | "audiovolumemute" | "mute" => (0x7F, 0, "volume_mute"),
+        "volume_up" | "audiovolumeup" | "vol_up" => (0x80, 0, "volume_up"),
+        "volume_down" | "audiovolumedown" | "vol_down" => (0x81, 0, "volume_down"),
+        "media_play_pause" | "mediaplaypause" | "play_pause" => (0xE8, 0, "media_play_pause"),
+        "media_next" | "mediatracknext" | "next_track" => (0xE9, 0, "media_next"),
+        "media_prev" | "mediatrackprevious" | "prev_track" => (0xEA, 0, "media_prev"),
+        "brightness_down" | "brightnessdown" => (0xEB, 0, "brightness_down"),
+        "brightness_up" | "brightnessup" => (0xEC, 0, "brightness_up"),
+        "eject" => (0xED, 0, "eject"),
+        "fn" | "globe" | "fn_globe" => (0xEE, 0, "fn_globe"),
         // Standalone modifier key taps
         "ctrl" | "control" | "lctrl" | "left_ctrl" | "leftcontrol" => (0xE0, 0, "left_ctrl"),
         "shift" | "lshift" | "left_shift" | "leftshift" => (0xE1, 0, "left_shift"),
@@ -239,6 +250,13 @@ fn match_system_macro(normalized_snake: &str) -> Option<&'static str> {
     match normalized_snake {
         "lock_screen" | "win_l" => Some("lock_screen"),
         "mission_control" | "win_tab" | "task_view" => Some("mission_control"),
+        "app_expose" | "application_windows" => Some("app_expose"),
+        "launchpad" => Some("launchpad"),
+        "space_left" | "prev_space" | "desktop_left" => Some("space_left"),
+        "space_right" | "next_space" | "desktop_right" => Some("space_right"),
+        "input_source_switch" | "ime_switch" => Some("input_source_switch"),
+        "emoji_picker" | "emoji" => Some("emoji_picker"),
+        "lookup" | "quick_look" | "lookup_quicklook" => Some("lookup_quicklook"),
         "show_desktop" | "win_d" => Some("show_desktop"),
         "ctrl_alt_del" | "ctrl_alt_delete" => Some("ctrl_alt_del"),
         "task_manager" | "force_quit" => Some("task_manager"),
@@ -528,6 +546,30 @@ mod tests {
         assert_eq!(
             parse_key_chord("hibernate", &[]).unwrap(),
             ParsedKeyAction::SystemMacro("hibernate")
+        );
+        assert_eq!(
+            parse_key_chord("launchpad", &[]).unwrap(),
+            ParsedKeyAction::SystemMacro("launchpad")
+        );
+        assert_eq!(
+            parse_key_chord("space_left", &[]).unwrap(),
+            ParsedKeyAction::SystemMacro("space_left")
+        );
+        assert_eq!(
+            parse_key_chord("NumpadEqual", &[]).unwrap(),
+            ParsedKeyAction::HidChord {
+                modifiers: 0,
+                usb_hid_usage: 0x67,
+                canonical: "kp_equal".into(),
+            }
+        );
+        assert_eq!(
+            parse_key_chord("MediaPlayPause", &[]).unwrap(),
+            ParsedKeyAction::HidChord {
+                modifiers: 0,
+                usb_hid_usage: 0xE8,
+                canonical: "media_play_pause".into(),
+            }
         );
     }
 
