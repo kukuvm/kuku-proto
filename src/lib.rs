@@ -9,6 +9,7 @@
 pub mod cloud;
 pub mod crash;
 pub mod diag;
+pub mod ext;
 pub mod key_chord;
 pub mod policy;
 pub mod url;
@@ -33,7 +34,8 @@ pub use cloud::{
     DEFAULT_VM_CONTROL_CENTER_URL, DeviceMeshLease, DeviceTrustMode, FeedbackScreenshotUpload,
     FeedbackSystemDiagnostics, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
     MeshNodeSummary, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, OfficialRelayNodeCert, OtaArtifactKind,
-    PublicChangelogEntry, PublicOAuthProviderBrief, RELAY_DEFAULT_NODE_PORT, RelayNodeOwnership,
+    PublicChangelogEntry, PublicOAuthProviderBrief, RELAY_DEFAULT_NODE_PORT,
+    RELAY_UPDATE_TRACK_CONTRIBUTED, RELAY_UPDATE_TRACK_OFFICIAL, RelayNodeOwnership,
     RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket, RelayTrafficReceiptRequest,
     RelayTransportCapabilities, relay_ws_to_http_tunnel_url,
     SelfHostedPeerAnnounce, SelfHostedPeerSummary, SelfHostedPeersResponse,
@@ -61,6 +63,13 @@ pub use diag::{
     get_diagnostic_log_snapshot, init_diagnostic_logger, record_diag, scrub_diagnostic_local_text,
     scrub_diagnostic_upload_text,
 };
+pub use ext::{
+    KRP_EXT_PROTO_VERSION, KrpExtBag, KrpExtPayload, MAX_DIRECTORY_EXT_BYTES,
+    MAX_RELAY_SUBSTREAM_TAG_LEN, MAX_RELAY_SUBSTREAMS_PER_SESSION, MAX_SIGNAL_EXT_BYTES,
+    UnrecognizedEnvelopeProbe, deserialize_lossy_vec, inspect_unrecognized_tagged_json,
+    is_forbidden_prototype_key, is_reserved_server_ext_key, is_valid_ext_schema,
+    is_valid_relay_substream_tag, validate_ext_map_key, validate_ext_value_bounds,
+};
 pub use key_chord::{
     HID_MOD_LALT, HID_MOD_LCTRL, HID_MOD_LMETA, HID_MOD_LSHIFT, HID_MOD_RALT, HID_MOD_RCTRL,
     HID_MOD_RMETA, HID_MOD_RSHIFT, ParsedKeyAction, parse_base_hid_key, parse_key_chord,
@@ -75,11 +84,12 @@ pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, p
 pub use wire::{
     AUDIO_CODEC_IMA_ADPCM_STEREO, AUDIO_CODEC_PCM16_LE, AUDIO_HEADER_LEN, AudioFrameHeader,
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
-    DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect,
-    HID_LOCK_FLAG_CAPS_ON, HID_LOCK_FLAG_CAPS_SYNC, HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC,
-    INPUT_ACK_LEN, ImaAdpcmStereoEncoder, InputAckPacket, InputAckStatus, KrpInputPacket,
-    MAX_TERM_DATA_CHUNK, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME,
-    OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK,
+    DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EXT_ENVELOPE_HEADER_LEN,
+    EXT_PACKET_FLAG_MUST_UNDERSTAND, HID_LOCK_FLAG_CAPS_ON, HID_LOCK_FLAG_CAPS_SYNC,
+    HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC, INPUT_ACK_LEN, ImaAdpcmStereoEncoder,
+    InputAckPacket, InputAckStatus, KrpBinaryExtPacket, KrpInputPacket,
+    MAX_EXT_ENVELOPE_PAYLOAD, MAX_TERM_DATA_CHUNK, MAX_TUNNEL_DATA_CHUNK, NavActionCode,
+    OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC, OP_EXT_ENVELOPE, OP_INPUT_ACK,
     OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION,
     OP_INPUT_POINTER_MOUSE, OP_INPUT_RELEASE_ALL, OP_INPUT_TARGET_BIND, OP_INPUT_TEXT_COMMIT,
     OP_INPUT_TRACKPAD_GESTURE, OP_INPUT_WHEEL_SCROLL,
@@ -146,6 +156,9 @@ pub enum RemoteNodeKind {
     HarmonyOsMobile,
     /// HarmonyOS PC / `2in1` laptop (`OH_AVScreenCapture` + `OH_Input` when `CONTROL_DEVICE` granted).
     HarmonyOsDesktop,
+    /// Forward-compatible fallback when an older peer or server encounters a future node kind.
+    #[serde(other)]
+    Unknown,
 }
 
 impl RemoteNodeKind {
@@ -199,14 +212,20 @@ pub enum StreamSourceId {
     AndroidVirtualApp { package_name: String },
     DesktopMonitor { monitor_index: u8 },
     DesktopWindow { window_id: u64 },
+    /// Forward-compatible fallback for unrecognized future stream sources.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCapabilities {
+    #[serde(default, deserialize_with = "crate::ext::deserialize_lossy_vec")]
     pub codecs: Vec<VideoFrameCodec>,
     pub supports_yuv444: bool,
     pub supports_audio_capture: bool,
     pub max_refresh_rate: u32,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,12 +237,16 @@ pub struct InputCapabilities {
     pub cursor_shape_sync: bool,
     #[serde(default)]
     pub trackpad_gestures: bool,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferCapabilities {
     pub clipboard_sync: bool,
     pub chunked_file_transfer: bool,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,6 +258,8 @@ pub struct AndroidTargetCapabilities {
     pub supports_vm_lifecycle: bool,
     pub supports_vm_hardware_ctl: bool,
     pub supports_amoled_blackout_keepawake: bool,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 /// Reserved capability namespace for future Windows/macOS/Linux host remote desktop.
@@ -255,6 +280,8 @@ pub struct DesktopTargetCapabilities {
     pub supports_power_control: bool,
     #[serde(default)]
     pub supports_multi_display_streams: bool,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 /// OS-resolved user directory paths advertised by a controlled host (`SHGetKnownFolderPath` on Windows,
@@ -419,6 +446,8 @@ pub struct TargetCapabilities {
     pub terminal: Option<TerminalTargetCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpTargetCapabilities>,
+    #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
+    pub ext: KrpExtBag,
 }
 
 impl TargetCapabilities {
@@ -437,6 +466,7 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 144),
+                ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
                 multitouch_slots: 10,
@@ -445,10 +475,12 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: true,
+                ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
                 chunked_file_transfer: true,
+                ext: KrpExtBag::new(),
             },
             android: Some(AndroidTargetCapabilities {
                 silent_apk_install: true,
@@ -458,6 +490,7 @@ impl TargetCapabilities {
                 supports_vm_lifecycle: true,
                 supports_vm_hardware_ctl: true,
                 supports_amoled_blackout_keepawake: false,
+                ext: KrpExtBag::new(),
             }),
             desktop: None,
             terminal: None,
@@ -475,6 +508,7 @@ impl TargetCapabilities {
                 supports_action_sequence: true,
                 missing_permissions_hint: None,
             }),
+            ext: KrpExtBag::new(),
         }
     }
 
@@ -492,6 +526,7 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 120),
+                ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
                 multitouch_slots: 10,
@@ -500,10 +535,12 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: true,
+                ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
                 chunked_file_transfer: true,
+                ext: KrpExtBag::new(),
             },
             android: Some(AndroidTargetCapabilities {
                 silent_apk_install: false, // PackageInstaller.Session prompts user once on non-root phone
@@ -513,10 +550,12 @@ impl TargetCapabilities {
                 supports_vm_lifecycle: false,
                 supports_vm_hardware_ctl: false,
                 supports_amoled_blackout_keepawake: true,
+                ext: KrpExtBag::new(),
             }),
             desktop: None,
             terminal: None,
             mcp: None,
+            ext: KrpExtBag::new(),
         }
     }
 
@@ -544,6 +583,7 @@ impl TargetCapabilities {
                     RemoteNodeKind::MacOsDesktop | RemoteNodeKind::WindowsDesktop
                 ),
                 max_refresh_rate: if max_hz == 0 { 0 } else { max_hz.clamp(30, 144) },
+                ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
                 multitouch_slots: 0,
@@ -552,10 +592,12 @@ impl TargetCapabilities {
                 relative_mouse: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
                 cursor_shape_sync: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
                 trackpad_gestures: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
+                ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
                 chunked_file_transfer: true,
+                ext: KrpExtBag::new(),
             },
             android: None,
             desktop: Some(DesktopTargetCapabilities {
@@ -584,12 +626,14 @@ impl TargetCapabilities {
                         | RemoteNodeKind::LinuxDesktop
                 ),
                 supports_multi_display_streams: true,
+                ext: KrpExtBag::new(),
             }),
             terminal: Some(TerminalTargetCapabilities::for_node_kind(kind, "user_home")),
             mcp: Some(McpTargetCapabilities {
                 supports_system_lock: true,
                 ..McpTargetCapabilities::default()
             }),
+            ext: KrpExtBag::new(),
         }
     }
 
@@ -602,6 +646,7 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: false,
                 max_refresh_rate: 0,
+                ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
                 multitouch_slots: 0,
@@ -610,10 +655,12 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: false,
+                ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
                 clipboard_sync: false,
                 chunked_file_transfer: true,
+                ext: KrpExtBag::new(),
             },
             android: None,
             desktop: None,
@@ -631,6 +678,7 @@ impl TargetCapabilities {
                 supports_action_sequence: false,
                 ..mcp
             }),
+            ext: KrpExtBag::new(),
         }
     }
 
@@ -651,6 +699,7 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 120),
+                ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
                 multitouch_slots: 0,
@@ -659,15 +708,18 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: false,
+                ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
                 chunked_file_transfer: true,
+                ext: KrpExtBag::new(),
             },
             android: None,
             desktop: None,
             terminal: None,
             mcp: None,
+            ext: KrpExtBag::new(),
         }
     }
 
@@ -692,6 +744,7 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 120),
+                ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
                 multitouch_slots: if input_injection_granted { 10 } else { 0 },
@@ -700,10 +753,12 @@ impl TargetCapabilities {
                 relative_mouse: input_injection_granted,
                 cursor_shape_sync: input_injection_granted,
                 trackpad_gestures: input_injection_granted,
+                ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
                 clipboard_sync: true,
                 chunked_file_transfer: true,
+                ext: KrpExtBag::new(),
             },
             android: None,
             desktop: Some(DesktopTargetCapabilities {
@@ -716,9 +771,11 @@ impl TargetCapabilities {
                 virtual_display_ready: None,
                 supports_power_control: false,
                 supports_multi_display_streams: true,
+                ext: KrpExtBag::new(),
             }),
             terminal: None,
             mcp: None,
+            ext: KrpExtBag::new(),
         }
     }
 }
@@ -964,7 +1021,11 @@ pub enum KrpRpcRequest {
         /// Optional ordered list of codecs the controller's hardware/software decoder accepts
         /// (e.g. `[H264AnnexB, ZlibRgb565, ZlibRgba, RawRgba]`). Empty maintains backward
         /// compatibility with legacy clients.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(
+            default,
+            deserialize_with = "crate::ext::deserialize_lossy_vec",
+            skip_serializing_if = "Vec::is_empty"
+        )]
         accepted_codecs: Vec<VideoFrameCodec>,
         /// Optional concurrent multi-display stream slot (`None` or `Some(0)` = primary slot `0`;
         /// `Some(1..=15)` = secondary display stream tagged with `VideoFrameHeader.source_id = slot`).
@@ -1324,6 +1385,16 @@ pub enum KrpRpcRequest {
     InspectActiveFileDrag {
         target_id: String,
     },
+    /// Universal forward-compatible RPC extension carrier over E2EE `ch-rpc`.
+    KrpExtension {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+        schema: String,
+        #[serde(default)]
+        must_understand: bool,
+        #[serde(default)]
+        payload: KrpExtPayload,
+    },
 }
 
 fn default_persistent_true() -> bool {
@@ -1582,6 +1653,14 @@ pub enum KrpRpcMessage {
         kind: Option<String>,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         seq: u64,
+        /// Epoch milliseconds when this clipboard payload was last copied/modified on the source OS
+        /// (`0` when unknown / pre-existing before watcher startup or legacy peer).
+        #[serde(default, skip_serializing_if = "is_zero_u64")]
+        updated_at_ms: u64,
+        /// Monotonic elapsed milliseconds since the clipboard was copied on the source OS at snapshot time
+        /// (`None` when `updated_at_ms == 0`), providing clock-skew immunity across devices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        age_ms: Option<u64>,
     },
     ThumbnailFrame {
         target_id: String,
@@ -1768,6 +1847,16 @@ pub enum KrpRpcMessage {
         files: Vec<ClipboardFileItem>,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         seq: u64,
+    },
+    /// Universal forward-compatible RPC reply / notification carrier over E2EE `ch-rpc`.
+    KrpExtension {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_id: Option<String>,
+        schema: String,
+        #[serde(default)]
+        must_understand: bool,
+        #[serde(default)]
+        payload: KrpExtPayload,
     },
     Error {
         code: String,
@@ -1965,6 +2054,7 @@ mod tests {
             official_verified: true,
             max_parallel_lanes: Some(4),
             standby_candidates: Vec::new(),
+            ext: KrpExtBag::new(),
         };
         assert_eq!(
             ticket.relay_https_url.as_deref(),
@@ -1987,6 +2077,7 @@ mod tests {
             policy: EntitlementPolicy::pioneer_free(),
             is_self_hosted: false,
             relay_cert: None,
+            ext: KrpExtBag::new(),
         };
         let encoded = serde_json::to_string(&sig).unwrap();
         let decoded: SignalEnvelope = serde_json::from_str(&encoded).unwrap();
@@ -2045,6 +2136,7 @@ mod tests {
             session_id: "sess-sh-1".into(),
             relay_ws_url: "ws://192.168.1.90:17690/v1/relay/sess-sh-1".into(),
             host_token: "custom-secret".into(),
+            ext: KrpExtBag::new(),
         };
         let json = serde_json::to_string(&bridge).unwrap();
         assert_eq!(serde_json::from_str::<SignalEnvelope>(&json).unwrap(), bridge);
@@ -2057,6 +2149,7 @@ mod tests {
             target_device_id: "host-1".into(),
             session_id: "p2p-1".into(),
             controller_addrs: vec!["198.51.100.10:55123".into()],
+            ext: KrpExtBag::new(),
         };
         let pj = serde_json::to_string(&punch).unwrap();
         assert_eq!(serde_json::from_str::<SignalEnvelope>(&pj).unwrap(), punch);
@@ -2074,19 +2167,48 @@ mod tests {
             files: Vec::new(),
             kind: Some("text".into()),
             seq: 1,
+            updated_at_ms: 1_765_000_000_000,
+            age_ms: Some(2_400),
         };
         let msg_json = serde_json::to_string(&clip_msg).unwrap();
         assert!(msg_json.contains("clipboard_data"));
+        assert!(msg_json.contains("updated_at_ms"));
+        assert!(msg_json.contains("age_ms"));
+        let decoded_clip: KrpRpcMessage = serde_json::from_str(&msg_json).unwrap();
+        match decoded_clip {
+            KrpRpcMessage::ClipboardData {
+                text,
+                seq,
+                updated_at_ms,
+                age_ms,
+                ..
+            } => {
+                assert_eq!(text, "KuKu-Clipboard-Sync");
+                assert_eq!(seq, 1);
+                assert_eq!(updated_at_ms, 1_765_000_000_000);
+                assert_eq!(age_ms, Some(2_400));
+            }
+            _ => panic!("expected ClipboardData"),
+        }
 
         let legacy_clip: KrpRpcMessage = serde_json::from_str(
             r#"{"event":"clipboard_data","data":{"target_id":"primary","text":"legacy"}}"#,
         )
         .unwrap();
         match legacy_clip {
-            KrpRpcMessage::ClipboardData { text, files, seq, .. } => {
+            KrpRpcMessage::ClipboardData {
+                text,
+                files,
+                seq,
+                updated_at_ms,
+                age_ms,
+                ..
+            } => {
                 assert_eq!(text, "legacy");
                 assert!(files.is_empty());
                 assert_eq!(seq, 0);
+                assert_eq!(updated_at_ms, 0);
+                assert_eq!(age_ms, None);
             }
             _ => panic!("expected ClipboardData"),
         }
@@ -2482,5 +2604,138 @@ mod tests {
             }
             other => panic!("expected DisplayModes, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn krp_extensibility_substreams_dual_track_relay_manifests_and_poison_pill_immunity() {
+        use ed25519_dalek::SigningKey;
+
+        // 1. Dynamic substream generalized parsing + `__diag__` immunity
+        assert_eq!(split_relay_substream_sid("__diag__"), ("__diag__", None));
+        assert_eq!(
+            split_relay_substream_sid("sess-1__media"),
+            ("sess-1", Some("media:0".into()))
+        );
+        assert_eq!(
+            split_relay_substream_sid("sess-1__media_15"),
+            ("sess-1", Some("media:15".into()))
+        );
+        assert_eq!(
+            split_relay_substream_sid("sess-1__media_20"),
+            ("sess-1", Some("ext:media_20".into()))
+        );
+        assert_eq!(
+            split_relay_substream_sid("sess-1__audio_opus"),
+            ("sess-1", Some("ext:audio_opus".into()))
+        );
+        assert_eq!(
+            split_relay_substream_sid("sess-1__quic-0"),
+            ("sess-1", Some("ext:quic-0".into()))
+        );
+
+        // 2. Dual-signature & track isolation on SignedRelayUpdateManifest
+        let cloud_auth_secret = [31u8; 32];
+        let cloud_auth_sec_hex = hex_encode(&cloud_auth_secret);
+        let cloud_auth_pub_hex =
+            hex_encode(&SigningKey::from_bytes(&cloud_auth_secret).verifying_key().to_bytes());
+
+        let offline_secret = [42u8; 32];
+        let offline_sec_hex = hex_encode(&offline_secret);
+        let offline_pub_hex =
+            hex_encode(&SigningKey::from_bytes(&offline_secret).verifying_key().to_bytes());
+
+        let mut contrib_manifest = SignedRelayUpdateManifest {
+            version: "0.1.8.0082".into(),
+            arch: "linux-x86_64".into(),
+            download_url: "https://downloads.kukuvm.com/kuku-relay/kuku-relay-linux-x86_64".into(),
+            sha256_hex: "b".repeat(64),
+            file_size_bytes: 8_388_608,
+            issued_at_ms: 1_000,
+            expires_at_ms: 60_000,
+            signature_hex: String::new(),
+            track: RELAY_UPDATE_TRACK_CONTRIBUTED.into(),
+            release_signature_hex: String::new(),
+            urgent_security: false,
+        };
+        contrib_manifest
+            .sign_release_with_offline_secret_hex(&offline_sec_hex)
+            .unwrap();
+        contrib_manifest
+            .sign_with_secret_hex(&cloud_auth_sec_hex)
+            .unwrap();
+
+        assert!(contrib_manifest
+            .verify_for_track(
+                RELAY_UPDATE_TRACK_CONTRIBUTED,
+                &cloud_auth_pub_hex,
+                &offline_pub_hex,
+                true,
+                5_000,
+            )
+            .is_ok());
+        // Cross-track replay onto official_managed MUST fail
+        assert!(contrib_manifest
+            .verify_for_track(
+                RELAY_UPDATE_TRACK_OFFICIAL,
+                &cloud_auth_pub_hex,
+                &offline_pub_hex,
+                true,
+                5_000,
+            )
+            .is_err());
+        // Missing or forged offline signature (compromised cloud server simulation) MUST fail
+        let mut forged = contrib_manifest.clone();
+        forged.sha256_hex = "c".repeat(64);
+        forged.sign_with_secret_hex(&cloud_auth_sec_hex).unwrap();
+        assert!(forged
+            .verify_for_track(
+                RELAY_UPDATE_TRACK_CONTRIBUTED,
+                &cloud_auth_pub_hex,
+                &offline_pub_hex,
+                true,
+                5_000,
+            )
+            .is_err());
+
+        // 3. Unknown future node_kind, future codec, and extra nested capabilities struct round-trip
+        let future_caps_json = serde_json::json!({
+            "node_kind": "vision_os_spatial",
+            "media": {
+                "codecs": ["HevcAnnexB", "Av1AnnexB", "H264AnnexB"],
+                "supports_yuv444": true,
+                "supports_audio_capture": true,
+                "max_refresh_rate": 120,
+                "hdr_color_volume": { "bt2020": true, "max_nits": 1600 }
+            },
+            "input": {
+                "multitouch_slots": 2,
+                "hid_keyboard": true,
+                "gamepad": false,
+                "relative_mouse": true,
+                "cursor_shape_sync": true
+            },
+            "transfer": {
+                "clipboard_sync": true,
+                "chunked_file_transfer": true
+            },
+            "android": null,
+            "desktop": null,
+            "spatial_eye_tracking": { "foveated": true, "dof": 6 }
+        });
+        let parsed_caps: TargetCapabilities =
+            serde_json::from_value(future_caps_json).expect("future TargetCapabilities must parse");
+        assert_eq!(parsed_caps.node_kind, RemoteNodeKind::Unknown);
+        assert_eq!(
+            parsed_caps.media.codecs,
+            vec![VideoFrameCodec::HevcAnnexB, VideoFrameCodec::H264AnnexB]
+        );
+        assert_eq!(
+            parsed_caps.media.ext.get("hdr_color_volume"),
+            Some(&serde_json::json!({ "bt2020": true, "max_nits": 1600 }))
+        );
+        assert_eq!(
+            parsed_caps.ext.get("spatial_eye_tracking"),
+            Some(&serde_json::json!({ "foveated": true, "dof": 6 }))
+        );
     }
 }
