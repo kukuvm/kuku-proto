@@ -1335,9 +1335,13 @@ pub struct CloudFeedbackSubmitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_log: Option<String>,
     /// Explicit list of optional metadata keys the user consented to share:
-    /// `"app_version"`, `"system_info"`, `"contact_email"`, `"screenshots"`, `"diagnostic_log"`.
+    /// `"app_version"`, `"system_info"`, `"contact_email"`, `"screenshots"`, `"diagnostic_log"`, `"account_identity"`.
     #[serde(default)]
     pub consented_fields: Vec<String>,
+    /// When signed in, whether to bind this feedback ticket to the authenticated cloud account
+    /// (`None` / `Some(true)` binds by default; `Some(false)` forces anonymous unlinked submission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bind_account: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1353,9 +1357,19 @@ pub struct CloudFeedbackLookupTicket {
     pub lookup_token: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_true_claim() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CloudFeedbackLookupRequest {
+    #[serde(default)]
     pub tickets: Vec<CloudFeedbackLookupTicket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    /// When true and authenticated, also claim any HMAC-verified local tickets onto the signed-in account.
+    #[serde(default = "default_true_claim")]
+    pub claim_to_account: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1363,6 +1377,23 @@ pub struct CloudFeedbackReplyPublic {
     pub reply_id: String,
     pub responder_name: String,
     pub body_text: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackFollowUpPublic {
+    pub followup_id: String,
+    /// `"comment"` (追评/补充) | `"reopen"` (新版本未解决，带日志重开)
+    pub action: String,
+    pub body_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default)]
+    pub has_diagnostic_log: bool,
+    #[serde(default)]
+    pub screenshot_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<u8>,
     pub created_at_ms: u64,
 }
 
@@ -1377,6 +1408,56 @@ pub struct CloudFeedbackStatusItem {
     pub created_at_ms: u64,
     #[serde(default)]
     pub replies: Vec<CloudFeedbackReplyPublic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_app_version: Option<String>,
+    #[serde(default)]
+    pub has_diagnostic_log: bool,
+    #[serde(default)]
+    pub bound_to_account: bool,
+    #[serde(default)]
+    pub reopen_count: u32,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub followups: Vec<CloudFeedbackFollowUpPublic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackFollowUpRequest {
+    /// `"comment"` (追评/补充) | `"reopen"` (新版本未解决，带日志重开)
+    #[serde(default)]
+    pub action: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_info: Option<FeedbackSystemDiagnostics>,
+    #[serde(default)]
+    pub screenshots: Vec<FeedbackScreenshotUpload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_log: Option<String>,
+    #[serde(default)]
+    pub consented_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFeedbackFollowUpResponse {
+    pub feedback_id: String,
+    pub followup_id: String,
+    pub status: String,
+    pub reopen_count: u32,
+    pub updated_at_ms: u64,
+    pub item: CloudFeedbackStatusItem,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

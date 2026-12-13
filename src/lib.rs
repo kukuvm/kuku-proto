@@ -24,6 +24,7 @@ pub use cloud::{
     CloudAppSsoStartResponse, CloudChangePasswordRequest, CloudDeleteAccountRequest,
     CloudDeviceEnrollCreateRequest, CloudDeviceEnrollCreateResponse,
     CloudDeviceEnrollRedeemRequest, CloudDeviceEnrollRedeemResponse,
+    CloudFeedbackFollowUpPublic, CloudFeedbackFollowUpRequest, CloudFeedbackFollowUpResponse,
     CloudFeedbackLookupRequest, CloudFeedbackLookupTicket, CloudFeedbackReplyPublic,
     CloudFeedbackStatusItem, CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse,
     CloudForgotPasswordRequest, CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse,
