@@ -23,7 +23,7 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// Monotonically incremented ONLY when Tauri `@tauri-apps/api` `invoke(...)` command names or
 /// payload schemas break backward compatibility. Used by `UI OTA` to prevent an older native shell
 /// from loading a hot UI bundle that calls not-yet-compiled Rust commands.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 10;
+pub const KUKU_REMOTE_IPC_ABI: u32 = 11;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
@@ -104,6 +104,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_max_port_mapping_rules() -> u32 {
+    32
+}
+
+fn default_max_port_mapping_streams() -> u32 {
+    128
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntitlementPolicy {
     pub plan_id: String,
@@ -121,6 +129,12 @@ pub struct EntitlementPolicy {
     /// Free users are explicitly allowed to route through customer self-hosted relay nodes without official throttling.
     #[serde(default = "default_true")]
     pub allow_self_hosted_relay: bool,
+    #[serde(default = "default_true")]
+    pub allow_port_mapping: bool,
+    #[serde(default = "default_max_port_mapping_rules")]
+    pub max_port_mapping_rules: u32,
+    #[serde(default = "default_max_port_mapping_streams")]
+    pub max_port_mapping_streams_per_host: u32,
 }
 
 impl Default for EntitlementPolicy {
@@ -147,6 +161,9 @@ impl EntitlementPolicy {
             max_apk_upload_mb: 4_096,
             allow_cross_device_sync: true,
             allow_self_hosted_relay: true,
+            allow_port_mapping: true,
+            max_port_mapping_rules: 32,
+            max_port_mapping_streams_per_host: 128,
         }
     }
 
@@ -166,6 +183,9 @@ impl EntitlementPolicy {
             max_apk_upload_mb: 200,
             allow_cross_device_sync: false,
             allow_self_hosted_relay: true,
+            allow_port_mapping: true,
+            max_port_mapping_rules: 2,
+            max_port_mapping_streams_per_host: 16,
         }
     }
 

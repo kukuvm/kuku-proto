@@ -434,6 +434,35 @@ impl Default for McpTargetCapabilities {
     }
 }
 
+/// Runtime-probed port-mapping capabilities advertised by a controlled host (`docs/20` §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortMappingTargetCapabilities {
+    pub supported: bool,
+    /// `"disabled"` | `"loopback_only"` | `"routable"`
+    pub scope: String,
+    #[serde(default)]
+    pub supports_probe: bool,
+    #[serde(default)]
+    pub supports_socks5_via_tcp: bool,
+    #[serde(default)]
+    pub max_concurrent_streams: u32,
+    #[serde(default)]
+    pub guest_blocked: bool,
+}
+
+impl Default for PortMappingTargetCapabilities {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            scope: "disabled".to_owned(),
+            supports_probe: false,
+            supports_socks5_via_tcp: false,
+            max_concurrent_streams: 0,
+            guest_blocked: false,
+        }
+    }
+}
+
 /// Modular capability bitmap advertised by each controllable target (`docs/08` §2.2 & `docs/11` §5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetCapabilities {
@@ -447,6 +476,8 @@ pub struct TargetCapabilities {
     pub terminal: Option<TerminalTargetCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpTargetCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_mapping: Option<PortMappingTargetCapabilities>,
     #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
     pub ext: KrpExtBag,
 }
@@ -509,6 +540,7 @@ impl TargetCapabilities {
                 supports_action_sequence: true,
                 missing_permissions_hint: None,
             }),
+            port_mapping: None,
             ext: KrpExtBag::new(),
         }
     }
@@ -556,6 +588,7 @@ impl TargetCapabilities {
             desktop: None,
             terminal: None,
             mcp: None,
+            port_mapping: None,
             ext: KrpExtBag::new(),
         }
     }
@@ -634,6 +667,14 @@ impl TargetCapabilities {
                 supports_system_lock: true,
                 ..McpTargetCapabilities::default()
             }),
+            port_mapping: Some(PortMappingTargetCapabilities {
+                supported: true,
+                scope: "routable".to_owned(),
+                supports_probe: true,
+                supports_socks5_via_tcp: true,
+                max_concurrent_streams: 128,
+                guest_blocked: false,
+            }),
             ext: KrpExtBag::new(),
         }
     }
@@ -679,6 +720,14 @@ impl TargetCapabilities {
                 supports_action_sequence: false,
                 ..mcp
             }),
+            port_mapping: Some(PortMappingTargetCapabilities {
+                supported: true,
+                scope: "routable".to_owned(),
+                supports_probe: true,
+                supports_socks5_via_tcp: true,
+                max_concurrent_streams: 128,
+                guest_blocked: false,
+            }),
             ext: KrpExtBag::new(),
         }
     }
@@ -720,6 +769,7 @@ impl TargetCapabilities {
             desktop: None,
             terminal: None,
             mcp: None,
+            port_mapping: None,
             ext: KrpExtBag::new(),
         }
     }
@@ -776,6 +826,7 @@ impl TargetCapabilities {
             }),
             terminal: None,
             mcp: None,
+            port_mapping: None,
             ext: KrpExtBag::new(),
         }
     }
@@ -1364,6 +1415,12 @@ pub enum KrpRpcRequest {
         #[serde(default)]
         mcp_origin: bool,
     },
+    /// Probes TCP reachability from the controlled host to `<remote_host>:<remote_port>` without allocating a stream.
+    ProbeTcpTunnel {
+        target_id: String,
+        remote_host: String,
+        remote_port: u16,
+    },
     /// Queries whether a newer OTA or installer update is available for the controlled host.
     CheckRemoteSelfUpdate,
     /// Triggers an in-session remote host update (`ui_hot` 0ms / `core_silent` <= 1.5s handoff).
@@ -1795,6 +1852,17 @@ pub enum KrpRpcMessage {
         stream_id: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_addr: Option<String>,
+    },
+    TcpTunnelProbeResult {
+        reachable: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_addr: Option<String>,
+        #[serde(default)]
+        latency_ms: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_message: Option<String>,
     },
     SessionKicked {
         reason_code: String,
@@ -2768,5 +2836,47 @@ mod tests {
             parsed_caps.ext.get("spatial_eye_tracking"),
             Some(&serde_json::json!({ "foveated": true, "dof": 6 }))
         );
+        assert_eq!(parsed_caps.port_mapping, None);
+
+        let probe_req = KrpRpcRequest::ProbeTcpTunnel {
+            target_id: "display-0".into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 3306,
+        };
+        let probe_json = serde_json::to_string(&probe_req).unwrap();
+        match serde_json::from_str::<KrpRpcRequest>(&probe_json).unwrap() {
+            KrpRpcRequest::ProbeTcpTunnel {
+                target_id,
+                remote_host,
+                remote_port,
+            } => {
+                assert_eq!(target_id, "display-0");
+                assert_eq!(remote_host, "127.0.0.1");
+                assert_eq!(remote_port, 3306);
+            }
+            other => panic!("expected ProbeTcpTunnel, got {other:?}"),
+        }
+
+        let probe_resp = KrpRpcMessage::TcpTunnelProbeResult {
+            reachable: true,
+            resolved_addr: Some("127.0.0.1:3306".into()),
+            latency_ms: 4,
+            error_code: None,
+            error_message: None,
+        };
+        let probe_resp_json = serde_json::to_string(&probe_resp).unwrap();
+        match serde_json::from_str::<KrpRpcMessage>(&probe_resp_json).unwrap() {
+            KrpRpcMessage::TcpTunnelProbeResult {
+                reachable,
+                resolved_addr,
+                latency_ms,
+                ..
+            } => {
+                assert!(reachable);
+                assert_eq!(resolved_addr.as_deref(), Some("127.0.0.1:3306"));
+                assert_eq!(latency_ms, 4);
+            }
+            other => panic!("expected TcpTunnelProbeResult, got {other:?}"),
+        }
     }
 }
