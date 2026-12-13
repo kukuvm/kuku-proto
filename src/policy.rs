@@ -251,6 +251,9 @@ fn default_relay_bitrate_kbps() -> u32 {
     6_000
 }
 fn default_wan_height_px() -> u32 {
+    0
+}
+fn default_relay_height_px() -> u32 {
     1080
 }
 fn default_multi_viewer_fps() -> u32 {
@@ -338,7 +341,7 @@ pub struct DynamicNetworkProfile {
     pub relay_auto_bitrate_kbps: u32,
     #[serde(default = "default_wan_height_px")]
     pub wan_max_height_px: u32,
-    #[serde(default = "default_wan_height_px")]
+    #[serde(default = "default_relay_height_px")]
     pub relay_max_height_px: u32,
     #[serde(default = "default_multi_viewer_fps")]
     pub multi_viewer_fps_cap: u32,
@@ -386,7 +389,7 @@ impl Default for DynamicNetworkProfile {
             wan_p2p_auto_bitrate_kbps: default_wan_bitrate_kbps(),
             relay_auto_bitrate_kbps: default_relay_bitrate_kbps(),
             wan_max_height_px: default_wan_height_px(),
-            relay_max_height_px: default_wan_height_px(),
+            relay_max_height_px: default_relay_height_px(),
             multi_viewer_fps_cap: default_multi_viewer_fps(),
             win_prefer_hw_mft: true,
             preferred_cloud_base_url: None,
@@ -428,6 +431,15 @@ impl DynamicNetworkProfile {
         out.lan_auto_bitrate_kbps = out.lan_auto_bitrate_kbps.clamp(1_500, 60_000);
         out.wan_p2p_auto_bitrate_kbps = out.wan_p2p_auto_bitrate_kbps.clamp(1_000, 50_000);
         out.relay_auto_bitrate_kbps = out.relay_auto_bitrate_kbps.clamp(800, 50_000);
+        // Migrate legacy uncustomized default (`rev<=1, updated_at_ms==0, balanced_default`) where
+        // WAN P2P direct inherited the 1080p relay cap, while strictly honoring any operator-saved cap.
+        if out.updated_at_ms == 0
+            && out.revision <= 1
+            && out.profile_label == "balanced_default"
+            && out.wan_max_height_px == 1080
+        {
+            out.wan_max_height_px = 0;
+        }
         out.wan_max_height_px = if out.wan_max_height_px == 0 {
             0
         } else {

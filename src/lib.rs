@@ -2311,6 +2311,36 @@ mod tests {
         assert!(poisoned.preferred_cloud_base_url.is_none());
         assert!(poisoned.fallback_cloud_base_urls.is_empty());
 
+        let def_prof = DynamicNetworkProfile::default();
+        assert_eq!(def_prof.wan_max_height_px, 0);
+        assert_eq!(def_prof.relay_max_height_px, 1080);
+
+        // Legacy uncustomized rev=1 default migrates WAN P2P cap from 1080 -> 0 (native)
+        let legacy_default = DynamicNetworkProfile {
+            revision: 1,
+            updated_at_ms: 0,
+            profile_label: "balanced_default".into(),
+            wan_max_height_px: 1080,
+            relay_max_height_px: 1080,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(legacy_default.wan_max_height_px, 0);
+        assert_eq!(legacy_default.relay_max_height_px, 1080);
+
+        // Operator-saved WAN P2P cap (`updated_at_ms > 0`) MUST be preserved
+        let operator_cap = DynamicNetworkProfile {
+            revision: 3,
+            updated_at_ms: 1_700_000_000_000,
+            profile_label: "weak-wan-anti-jitter".into(),
+            wan_max_height_px: 1080,
+            relay_max_height_px: 1080,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(operator_cap.wan_max_height_px, 1080);
+        assert_eq!(operator_cap.relay_max_height_px, 1080);
+
         assert!(validate_strong_security_pin("123456").is_err());
         assert!(validate_strong_security_pin("12345678").is_err());
         assert!(validate_strong_security_pin("abcdefgh").is_err());

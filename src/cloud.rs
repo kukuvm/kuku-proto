@@ -742,7 +742,7 @@ impl OfficialRelayNodeCert {
         authority_pubkey_hex: &str,
         now_ms: u64,
     ) -> Result<(), String> {
-        if now_ms < self.issued_at_ms || now_ms >= self.expires_at_ms {
+        if now_ms.saturating_add(300_000) < self.issued_at_ms || now_ms >= self.expires_at_ms {
             return Err("official relay certificate expired or not yet valid".into());
         }
         let pk_bytes = hex_decode_32(authority_pubkey_hex)?;
@@ -756,9 +756,11 @@ impl OfficialRelayNodeCert {
     }
 }
 
-/// Pure client-local configuration for a customer's self-hosted `kuku-relay-node`.
-/// Stored strictly on client/host disk; NEVER uploaded to, read by, or synchronized with `KuKu Cloud`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Client-managed configuration for a customer's self-hosted `kuku-relay` node.
+/// Stays strictly local-only on disk by default; only synchronizes across same-account devices when
+/// the user explicitly opts into Self-Hosted Relay Sync (either passphrase-derived E2EE bundle mode
+/// or metadata-only mode without `access_token`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfHostedRelayNode {
     pub id: String,
     pub name: String,
@@ -768,6 +770,15 @@ pub struct SelfHostedRelayNode {
     /// Optional Ed25519 public key pin (`hex`), matching RustDesk self-hosted key verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_pubkey_hex: Option<String>,
+    /// `"auto"` (Direct P2P first + Self-Hosted Relay fallback, default) or `"relay_only"` (Force Self-Hosted Relay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_mode: Option<String>,
+    /// Web controller HTTPS tunnel preference: `"auto" | "https_stream" | "https_poll"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_mode: Option<String>,
+    /// Unix epoch ms for deterministic multi-device LWW sync (`0` for legacy entries).
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 /// Deterministic privacy-safe account fingerprint (`sha256(user_id)[..16 hex]`) for LAN beacons.
@@ -1108,9 +1119,11 @@ pub struct DeviceMeshLease {
 }
 
 impl DeviceMeshLease {
-    /// Returns true if the lease has not expired at `now_ms`.
+    /// Returns true if the lease has not expired at `now_ms` (allowing 5-minute clock skew).
     pub fn is_valid_at(&self, now_ms: u64) -> bool {
-        now_ms >= self.issued_at_ms && now_ms < self.expires_at_ms && !self.signature_hex.is_empty()
+        now_ms.saturating_add(300_000) >= self.issued_at_ms
+            && now_ms < self.expires_at_ms
+            && !self.signature_hex.is_empty()
     }
 
     /// Canonical deterministic signing payload verified by `KuKu Cloud` and mesh peers.
@@ -1150,7 +1163,7 @@ impl DeviceMeshLease {
         authority_pubkey_hex: &str,
         now_ms: u64,
     ) -> Result<(), String> {
-        if now_ms < self.issued_at_ms || now_ms >= self.expires_at_ms {
+        if now_ms.saturating_add(300_000) < self.issued_at_ms || now_ms >= self.expires_at_ms {
             return Err("device mesh lease expired or not yet valid".into());
         }
         let pk_bytes = hex_decode_32(authority_pubkey_hex)?;
@@ -1922,4 +1935,84 @@ pub enum SignalEnvelope {
         code: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod self_hosted_relay_schema_tests {
+    use super::*;
+
+    #[test]
+    fn self_hosted_relay_node_backward_compat_and_additive_fields() {
+        let legacy_json = r#"{"id":"sh-1","name":"NAS","ws_url":"ws://192.168.1.10:17690","access_token":"secret123"}"#;
+        let parsed: SelfHostedRelayNode =
+            serde_json::from_str(legacy_json).expect("deserialize legacy SelfHostedRelayNode");
+        assert_eq!(parsed.id, "sh-1");
+        assert_eq!(parsed.connection_mode, None);
+        assert_eq!(parsed.link_mode, None);
+        assert_eq!(parsed.updated_at_ms, 0);
+
+        let enriched = SelfHostedRelayNode {
+            id: "sh-2".into(),
+            name: "Edge".into(),
+            ws_url: "wss://relay.example.com:17690".into(),
+            access_token: None,
+            server_pubkey_hex: Some("ab".repeat(32)),
+            connection_mode: Some("relay_only".into()),
+            link_mode: Some("https_stream".into()),
+            updated_at_ms: 1_760_000_999_000,
+        };
+        let serialized = serde_json::to_string(&enriched).unwrap();
+        let roundtrip: SelfHostedRelayNode = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, enriched);
+    }
+
+    #[test]
+    fn relay_cert_and_mesh_lease_allow_5min_clock_skew_but_reject_far_future_or_expired() {
+        let authority_secret = [11u8; 32];
+        let signing = SigningKey::from_bytes(&authority_secret);
+        let pub_hex = hex_encode(&signing.verifying_key().to_bytes());
+        let sec_hex = hex_encode(&authority_secret);
+
+        let issued = 1_000_000u64;
+        let expires = 2_000_000u64;
+        let mut cert = OfficialRelayNodeCert {
+            node_id: "hk-edge-1".into(),
+            display_name: "HK Edge 1".into(),
+            region: "ap-east-1".into(),
+            ws_url: "wss://relay-hk.kukuvm.com:17690".into(),
+            node_pubkey_hex: hex_encode(&[22u8; 32]),
+            issued_at_ms: issued,
+            expires_at_ms: expires,
+            signature_hex: String::new(),
+        };
+        cert.sign_with_secret_hex(&sec_hex).unwrap();
+        // Local host clock lagging Cloud by 120s (within 300s leeway) must succeed
+        assert!(cert.verify_with_authority_pubkey(&pub_hex, issued - 120_000).is_ok());
+        assert!(cert.verify_with_authority_pubkey(&pub_hex, issued - 300_000).is_ok());
+        // Beyond 300s future skew or expired must be rejected
+        assert!(cert.verify_with_authority_pubkey(&pub_hex, issued - 300_001).is_err());
+        assert!(cert.verify_with_authority_pubkey(&pub_hex, expires).is_err());
+
+        let mut lease = DeviceMeshLease {
+            lease_id: "lease-skew".into(),
+            user_id: "u-1".into(),
+            email: "u@kukuvm.com".into(),
+            device_id: "dev-win-1".into(),
+            node_kind: RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            display_name: "Win Host".into(),
+            os_platform: "windows".into(),
+            public_key_hex: hex_encode(&[33u8; 32]),
+            policy: EntitlementPolicy::pioneer_free(),
+            issued_at_ms: issued,
+            expires_at_ms: expires,
+            signature_hex: String::new(),
+        };
+        lease.sign_with_secret_hex(&sec_hex).unwrap();
+        assert!(lease.is_valid_at(issued - 120_000));
+        assert!(lease.verify_with_authority_pubkey(&pub_hex, issued - 120_000).is_ok());
+        assert!(!lease.is_valid_at(issued - 300_001));
+        assert!(lease.verify_with_authority_pubkey(&pub_hex, issued - 300_001).is_err());
+        assert!(lease.verify_with_authority_pubkey(&pub_hex, expires).is_err());
+    }
 }
