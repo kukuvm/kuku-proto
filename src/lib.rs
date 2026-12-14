@@ -61,8 +61,8 @@ pub use crash::{
 pub use crash::{run_crash_watchdog_blocking, spawn_detached_crash_watchdog};
 pub use diag::{
     DIAG_LOG_ANDROID_TAG, DiagLevel, DiagnosticLogSnapshot, clear_diagnostic_logs,
-    get_diagnostic_log_snapshot, init_diagnostic_logger, record_diag, scrub_diagnostic_local_text,
-    scrub_diagnostic_upload_text,
+    get_diagnostic_log_snapshot, init_diagnostic_logger, is_diag_verbose, record_diag,
+    record_diag_verbose, scrub_diagnostic_local_text, scrub_diagnostic_upload_text,
 };
 pub use ext::{
     KRP_EXT_PROTO_VERSION, KrpExtBag, KrpExtPayload, MAX_DIRECTORY_EXT_BYTES,

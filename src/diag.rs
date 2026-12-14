@@ -31,6 +31,7 @@ pub const DIAG_LOG_ANDROID_TAG: &str = "KuKuDiag";
 
 const ACTIVE_LOG_NAME: &str = "kuku-diag.log";
 const ROTATED_LOG_NAME: &str = "kuku-diag.1.log";
+const VERBOSE_FLAG_NAME: &str = "verbose.flag";
 const MAX_SEGMENT_BYTES: u64 = 384 * 1024;
 const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 const GC_EVERY_N_WRITES: u64 = 200;
@@ -39,6 +40,70 @@ const RECENT_RING_CAP: usize = 320;
 const STICKY_ALERT_CAP: usize = 80;
 const MAX_EXPORT_CHARS: usize = 48_000;
 const MAX_LINE_CHARS: usize = 512;
+
+static DIAG_VERBOSE_ENV: OnceLock<bool> = OnceLock::new();
+static DIAG_VERBOSE_CACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static DIAG_VERBOSE_LAST_POLL_SECS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static DIAG_VERBOSE_FLAG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn parse_verbose_env_flag() -> bool {
+    for key in ["KUKU_DIAG_VERBOSE", "KUKU_LOG"] {
+        if let Ok(raw) = std::env::var(key) {
+            let v = raw.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "1" | "true" | "yes" | "on" | "debug" | "trace" | "verbose")
+                || v.contains("debug")
+                || v.contains("trace")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn monotonic_coarse_secs() -> u64 {
+    static BOOT: OnceLock<Instant> = OnceLock::new();
+    BOOT.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Returns `true` when opt-in verbose diagnostics are active via `KUKU_DIAG_VERBOSE=1`
+/// (`KUKU_LOG=debug`) or `<data_dir>/diagnostics/verbose.flag` (hot-polled at most once every 2s).
+pub fn is_diag_verbose() -> bool {
+    if *DIAG_VERBOSE_ENV.get_or_init(parse_verbose_env_flag) {
+        return true;
+    }
+    let now_s = monotonic_coarse_secs();
+    let prev_s = DIAG_VERBOSE_LAST_POLL_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_s.saturating_sub(prev_s) >= 2
+        && DIAG_VERBOSE_LAST_POLL_SECS
+            .compare_exchange(
+                prev_s,
+                now_s,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        let flag_exists = DIAG_VERBOSE_FLAG_PATH
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.as_ref().map(|p| p.exists()))
+            .unwrap_or(false);
+        DIAG_VERBOSE_CACHED.store(flag_exists, std::sync::atomic::Ordering::Relaxed);
+        return flag_exists;
+    }
+    DIAG_VERBOSE_CACHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Records an opt-in verbose diagnostic trace (`[INFO] [<category>] [verbose] ...`) only when
+/// [`is_diag_verbose`] is enabled.
+pub fn record_diag_verbose(category: &str, message: &str) {
+    if is_diag_verbose() {
+        record_diag(DiagLevel::Info, category, &format!("[verbose] {message}"));
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -508,7 +573,7 @@ fn gc_stale_files_in_dir(dir: &Path, keep_active_log: bool) {
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if keep_active_log && fname == ACTIVE_LOG_NAME {
+        if keep_active_log && (fname == ACTIVE_LOG_NAME || fname == VERBOSE_FLAG_NAME) {
             continue;
         }
         let is_temp = fname.ends_with(".tmp");
@@ -628,6 +693,15 @@ pub fn init_diagnostic_logger(product: &str, app_version: &str, data_dir: &Path)
     run_gc(&inner);
     hydrate_rings_from_disk(&mut inner);
 
+    let verbose_flag = inner.primary_dir.join(VERBOSE_FLAG_NAME);
+    let initial_flag_verbose = verbose_flag.exists();
+    let flag_lock = DIAG_VERBOSE_FLAG_PATH.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = flag_lock.lock() {
+        *g = Some(verbose_flag);
+    }
+    DIAG_VERBOSE_CACHED.store(initial_flag_verbose, std::sync::atomic::Ordering::Relaxed);
+    DIAG_VERBOSE_LAST_POLL_SECS.store(monotonic_coarse_secs(), std::sync::atomic::Ordering::Relaxed);
+
     if let Some(existing) = DIAG_STATE.get() {
         if let Ok(mut g) = existing.lock() {
             *g = inner;
@@ -637,16 +711,18 @@ pub fn init_diagnostic_logger(product: &str, app_version: &str, data_dir: &Path)
     }
 
     let _ = tracing::subscriber::set_global_default(KuKuTracingDiagSubscriber);
+    let verbose_now = is_diag_verbose();
     record_diag(
         DiagLevel::Info,
         "app.boot",
         &format!(
-            "product={} version={} os={}/{} pid={}",
+            "product={} version={} os={}/{} pid={}{}",
             product,
             app_version,
             std::env::consts::OS,
             std::env::consts::ARCH,
-            std::process::id()
+            std::process::id(),
+            if verbose_now { " diag_verbose=true" } else { "" }
         ),
     );
 }
@@ -869,7 +945,9 @@ impl Subscriber for KuKuTracingDiagSubscriber {
         match *metadata.level() {
             Level::ERROR | Level::WARN => true,
             Level::INFO => metadata.target().starts_with("kuku"),
-            _ => false,
+            Level::DEBUG | Level::TRACE => {
+                metadata.target().starts_with("kuku") && is_diag_verbose()
+            }
         }
     }
 
@@ -886,6 +964,11 @@ impl Subscriber for KuKuTracingDiagSubscriber {
             Level::ERROR => DiagLevel::Error,
             Level::WARN => DiagLevel::Warn,
             Level::INFO if meta.target().starts_with("kuku") => DiagLevel::Info,
+            Level::DEBUG | Level::TRACE
+                if meta.target().starts_with("kuku") && is_diag_verbose() =>
+            {
+                DiagLevel::Info
+            }
             _ => return,
         };
         let mut visitor = DiagFieldVisitor::default();
