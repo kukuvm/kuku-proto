@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 /// Updated ONLY when major/minor/patch changes (`0.1.8` -> `0.1.9`), NEVER on routine 4th-segment
 /// `--build` increments (`0.1.8.0035` -> `0.1.8.0036`), keeping `kuku-proto` and all downstream
 /// library crates 100% cached across daily releases.
-pub const KUKU_APP_BASE_SEMVER: &str = "0.1.8";
+pub const KUKU_APP_BASE_SEMVER: &str = "0.1.9";
 
 /// Compile-time fallback version string for pure library unit tests when no leaf binary has
 /// registered its 4-segment `VERSION` yet. Runtime code should read [`app_display_version`] or
