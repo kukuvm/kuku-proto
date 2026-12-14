@@ -43,7 +43,8 @@ pub use cloud::{
     SelfHostedPunchRequest, SelfHostedPunchResponse, SelfHostedRelayNode,
     SelfHostedSignalEnvelope, SignalEnvelope, SignedClientOtaArtifact,
     SignedCloudEndpointDirective,
-    SignedRelayUpdateManifest, TransportPathKind, account_hint_for_user, derive_peer_code,
+    SignedRelayUpdateManifest, TransportPathKind, WakeOnLanHttpRequest, WakeOnLanHttpResponse,
+    account_hint_for_user, derive_peer_code,
     format_peer_code, hex_decode_vec, hex_encode, hmac_sha256_hex, is_newer_semver,
     is_same_major_minor_patch, normalize_peer_code, normalize_private_node_ws_url,
     parse_semver_triple, parse_version_quad, private_node_scope_id,
@@ -1272,6 +1273,10 @@ pub enum KrpRpcRequest {
         /// and omits session-disconnect rollback (`restore_all_display_resolutions` will not revert it).
         #[serde(default, skip_serializing_if = "is_false")]
         permanent: bool,
+        /// Optional OS-level system DPI scale percentage (e.g. `100`, `125`, `150`, `175`, `200`, `250`, `300`).
+        /// Takes precedence over boolean `hi_dpi` when provided.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_percent: Option<u32>,
     },
     /// Dynamically creates an extended virtual display on the controlled desktop host.
     CreateVirtualDisplay {
@@ -1283,6 +1288,9 @@ pub enum KrpRpcRequest {
         hi_dpi: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Optional initial OS-level system DPI scale percentage (e.g. `100`, `125`, `150`, `175`, `200`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale_percent: Option<u32>,
     },
     /// Removes a previously created virtual display (`target_id` or `"all"`).
     RemoveVirtualDisplay {
@@ -1572,6 +1580,15 @@ pub struct DisplayModesSnapshot {
     /// Whether the monitor / host OS supports toggling HiDPI scaling dynamically.
     #[serde(default)]
     pub supports_hi_dpi: bool,
+    /// Current OS-level system display scale percentage (e.g. `100`, `125`, `150`, `200`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_scale_percent: Option<u32>,
+    /// OS-recommended system display scale percentage for this monitor, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_scale_percent: Option<u32>,
+    /// Supported OS-level system display scale percentage options (sorted ascending).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scale_options: Vec<u32>,
 }
 
 /// Result returned after applying a display resolution / HiDPI mode switch (`SetDisplayResolution`).
@@ -1580,6 +1597,8 @@ pub struct AppliedDisplayResolution {
     pub logical: (u32, u32),
     pub pixel: (u32, u32),
     pub hi_dpi: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_percent: Option<u32>,
 }
 
 /// Monitor-local pixel crop rectangle `[x, y, width, height]` for region-of-interest screen snapshots.
@@ -1771,6 +1790,12 @@ pub enum KrpRpcMessage {
         current_hi_dpi: bool,
         #[serde(default)]
         supports_hi_dpi: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_scale_percent: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recommended_scale_percent: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scale_options: Vec<u32>,
     },
     TerminalEnvironment {
         target_id: String,
@@ -2631,7 +2656,7 @@ mod tests {
         .unwrap();
         assert_eq!(legacy_profile.client_prefs_json, None);
 
-        // Legacy `SetDisplayResolution` without `hi_dpi` or `permanent` defaults cleanly
+        // Legacy `SetDisplayResolution` without `hi_dpi`, `permanent`, or `scale_percent` defaults cleanly
         let legacy_set_res: KrpRpcRequest = serde_json::from_value(serde_json::json!({
             "method": "set_display_resolution",
             "params": {
@@ -2648,36 +2673,75 @@ mod tests {
                 height,
                 hi_dpi,
                 permanent,
+                scale_percent,
             } => {
                 assert_eq!(target_id, "display-0");
                 assert_eq!((width, height), (1920, 1080));
                 assert_eq!(hi_dpi, None);
                 assert!(!permanent);
+                assert_eq!(scale_percent, None);
             }
             other => panic!("expected SetDisplayResolution, got {other:?}"),
         }
 
-        // Permanent `SetDisplayResolution` round-trips `permanent: true`, while `permanent: false` omits key
+        // Permanent `SetDisplayResolution` round-trips `permanent: true` & `scale_percent`, while false/None omits keys
         let perm_req = KrpRpcRequest::SetDisplayResolution {
             target_id: "display-0".into(),
             width: 2560,
             height: 1440,
             hi_dpi: Some(true),
             permanent: true,
+            scale_percent: Some(150),
         };
         let perm_val = serde_json::to_value(&perm_req).unwrap();
         assert_eq!(perm_val["params"]["permanent"], serde_json::json!(true));
+        assert_eq!(perm_val["params"]["scale_percent"], serde_json::json!(150));
+        let perm_rt: KrpRpcRequest = serde_json::from_value(perm_val).unwrap();
+        match perm_rt {
+            KrpRpcRequest::SetDisplayResolution { scale_percent, .. } => {
+                assert_eq!(scale_percent, Some(150));
+            }
+            other => panic!("expected SetDisplayResolution, got {other:?}"),
+        }
         let temp_req = KrpRpcRequest::SetDisplayResolution {
             target_id: "display-0".into(),
             width: 1920,
             height: 1080,
             hi_dpi: None,
             permanent: false,
+            scale_percent: None,
         };
         let temp_val = serde_json::to_value(&temp_req).unwrap();
         assert!(temp_val["params"].get("permanent").is_none());
+        assert!(temp_val["params"].get("scale_percent").is_none());
 
-        // Legacy `DisplayModes` without `current_hi_dpi` / `supports_hi_dpi` / `has_hi_dpi` deserializes cleanly
+        // Legacy `CreateVirtualDisplay` without `scale_percent` defaults to `None`, new payload round-trips
+        let legacy_vdisp: KrpRpcRequest = serde_json::from_value(serde_json::json!({
+            "method": "create_virtual_display",
+            "params": {
+                "width": 2560,
+                "height": 1440
+            }
+        }))
+        .unwrap();
+        match legacy_vdisp {
+            KrpRpcRequest::CreateVirtualDisplay { scale_percent, .. } => {
+                assert_eq!(scale_percent, None);
+            }
+            other => panic!("expected CreateVirtualDisplay, got {other:?}"),
+        }
+        let vdisp_scaled = KrpRpcRequest::CreateVirtualDisplay {
+            width: 2560,
+            height: 1600,
+            refresh_rate: 60,
+            hi_dpi: true,
+            name: None,
+            scale_percent: Some(150),
+        };
+        let vdisp_val = serde_json::to_value(&vdisp_scaled).unwrap();
+        assert_eq!(vdisp_val["params"]["scale_percent"], serde_json::json!(150));
+
+        // Legacy `DisplayModes` without `current_hi_dpi` / `supports_hi_dpi` / `scale_options` deserializes cleanly
         let legacy_modes: KrpRpcMessage = serde_json::from_value(serde_json::json!({
             "event": "display_modes",
             "data": {
@@ -2692,14 +2756,54 @@ mod tests {
             KrpRpcMessage::DisplayModes {
                 current_hi_dpi,
                 supports_hi_dpi,
+                current_scale_percent,
+                recommended_scale_percent,
+                scale_options,
                 modes,
                 ..
             } => {
                 assert!(!current_hi_dpi);
                 assert!(!supports_hi_dpi);
+                assert_eq!(current_scale_percent, None);
+                assert_eq!(recommended_scale_percent, None);
+                assert!(scale_options.is_empty());
                 assert_eq!(modes.len(), 1);
                 assert!(!modes[0].has_hi_dpi);
                 assert!(!modes[0].has_lo_dpi);
+            }
+            other => panic!("expected DisplayModes, got {other:?}"),
+        }
+
+        // New `DisplayModes` with `scale_options` & `current_scale_percent` round-trips cleanly
+        let scaled_modes = KrpRpcMessage::DisplayModes {
+            target_id: "display-0".into(),
+            current: (2560, 1600),
+            original: (2560, 1600),
+            modes: vec![DisplayResolutionOption {
+                width: 2560,
+                height: 1600,
+                is_native: true,
+                has_hi_dpi: true,
+                has_lo_dpi: true,
+            }],
+            current_hi_dpi: true,
+            supports_hi_dpi: true,
+            current_scale_percent: Some(150),
+            recommended_scale_percent: Some(150),
+            scale_options: vec![100, 125, 150, 175, 200],
+        };
+        let scaled_val = serde_json::to_value(&scaled_modes).unwrap();
+        let scaled_rt: KrpRpcMessage = serde_json::from_value(scaled_val).unwrap();
+        match scaled_rt {
+            KrpRpcMessage::DisplayModes {
+                current_scale_percent,
+                recommended_scale_percent,
+                scale_options,
+                ..
+            } => {
+                assert_eq!(current_scale_percent, Some(150));
+                assert_eq!(recommended_scale_percent, Some(150));
+                assert_eq!(scale_options, vec![100, 125, 150, 175, 200]);
             }
             other => panic!("expected DisplayModes, got {other:?}"),
         }

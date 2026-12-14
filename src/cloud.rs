@@ -1480,6 +1480,10 @@ pub struct MeshDeviceRegistration {
     pub lan_addrs: Vec<String>,
     #[serde(default)]
     pub wan_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wol_macs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wol_broadcast_addrs: Vec<String>,
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
@@ -1504,12 +1508,126 @@ pub struct MeshNodeSummary {
     pub lan_addrs: Vec<String>,
     #[serde(default)]
     pub wan_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wol_macs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wol_broadcast_addrs: Vec<String>,
     pub requires_pin: bool,
     #[serde(default)]
     pub targets: Vec<RemoteTargetSummary>,
     pub last_seen_ms: u64,
     #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
     pub ext: KrpExtBag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WakeOnLanHttpRequest {
+    #[serde(default)]
+    pub macs: Vec<String>,
+    #[serde(default)]
+    pub broadcast_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeOnLanHttpResponse {
+    pub target_device_id: String,
+    pub target_online: bool,
+    #[serde(default)]
+    pub normalized_macs: Vec<String>,
+    pub dispatched_peer_count: usize,
+    #[serde(default)]
+    pub dispatched_peer_ids: Vec<String>,
+}
+
+/// Parses a MAC address string (`AA:BB:CC:DD:EE:FF`, `AA-BB-CC-DD-EE-FF`, `AABB.CCDD.EEFF`, or
+/// `AABBCCDDEEFF`), rejecting all-zero, broadcast (`FF:FF:FF:FF:FF:FF`), and multicast (`lsb(byte0)=1`) MACs.
+pub fn parse_unicast_wol_mac(raw: &str) -> Option<[u8; 6]> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if clean.len() != 12 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    let bytes = clean.as_bytes();
+    for (i, slot) in mac.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    if mac == [0u8; 6] || mac == [0xff; 6] || (mac[0] & 0x01) != 0 {
+        return None;
+    }
+    Some(mac)
+}
+
+/// Formats a 6-byte hardware MAC address as uppercase colon-delimited `AA:BB:CC:DD:EE:FF`.
+pub fn format_wol_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Normalizes and deduplicates unicast hardware MAC addresses (max 16).
+pub fn normalize_wol_mac_list(macs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in macs {
+        if let Some(parsed) = parse_unicast_wol_mac(raw) {
+            let formatted = format_wol_mac(parsed);
+            if !out.contains(&formatted) {
+                out.push(formatted);
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Sanitizes broadcast IPv4 destinations (`a.b.c.d` or `a.b.c.d:port`) into normalized IPv4 strings (max 16).
+pub fn normalize_wol_broadcast_addrs(addrs: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in addrs {
+        let trimmed = raw.trim();
+        let ip_opt = trimmed
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .or_else(|| {
+                trimmed
+                    .parse::<std::net::SocketAddrV4>()
+                    .ok()
+                    .map(|sa| *sa.ip())
+            });
+        if let Some(ip) = ip_opt
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+            && !ip.is_multicast()
+        {
+            let s = ip.to_string();
+            if !out.contains(&s) {
+                out.push(s);
+                if out.len() >= 16 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds a standard 102-byte IEEE 802.3 Wake-on-LAN magic packet (`6 x 0xFF` + `16 x MAC`).
+pub fn build_wol_magic_packet(mac: [u8; 6]) -> [u8; 102] {
+    let mut pkt = [0xffu8; 102];
+    for chunk in pkt[6..].as_chunks_mut::<6>().0 {
+        chunk.copy_from_slice(&mac);
+    }
+    pkt
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2012,6 +2130,18 @@ pub enum SignalEnvelope {
         #[serde(default)]
         closed: bool,
     },
+    /// Same-account Wake-on-LAN forward dispatched by `KuKu Cloud` to online peers on the offline target's LAN.
+    WakeOnLanRequest {
+        target_device_id: String,
+        #[serde(default)]
+        controller_device_id: String,
+        #[serde(default)]
+        macs: Vec<String>,
+        #[serde(default)]
+        broadcast_addrs: Vec<String>,
+        #[serde(default)]
+        lan_addrs: Vec<String>,
+    },
     Error {
         code: String,
         message: String,
@@ -2095,5 +2225,48 @@ mod self_hosted_relay_schema_tests {
         assert!(!lease.is_valid_at(issued - 300_001));
         assert!(lease.verify_with_authority_pubkey(&pub_hex, issued - 300_001).is_err());
         assert!(lease.verify_with_authority_pubkey(&pub_hex, expires).is_err());
+    }
+
+    #[test]
+    fn wol_mac_normalization_and_magic_packet_construction() {
+        assert_eq!(parse_unicast_wol_mac("00:00:00:00:00:00"), None);
+        assert_eq!(parse_unicast_wol_mac("ff:ff:ff:ff:ff:ff"), None);
+        // Multicast bit set on first octet (`01:...`) is rejected for unicast NICs
+        assert_eq!(parse_unicast_wol_mac("01:00:5e:00:00:01"), None);
+        assert_eq!(parse_unicast_wol_mac("not-a-mac"), None);
+
+        let mac = parse_unicast_wol_mac("a4-bb-6d-12-34-56").expect("valid mac");
+        assert_eq!(mac, [0xa4, 0xbb, 0x6d, 0x12, 0x34, 0x56]);
+        assert_eq!(format_wol_mac(mac), "A4:BB:6D:12:34:56");
+
+        let normalized = normalize_wol_mac_list(&[
+            "a4-bb-6d-12-34-56".into(),
+            "A4:BB:6D:12:34:56".into(),
+            "00:00:00:00:00:00".into(),
+            "38f9.d301.0203".into(),
+        ]);
+        assert_eq!(
+            normalized,
+            vec!["A4:BB:6D:12:34:56".to_owned(), "38:F9:D3:01:02:03".to_owned()]
+        );
+
+        let bcasts = normalize_wol_broadcast_addrs(&[
+            "192.168.1.255:9".into(),
+            "192.168.1.255".into(),
+            "127.0.0.1".into(),
+            "0.0.0.0".into(),
+            "255.255.255.255".into(),
+        ]);
+        assert_eq!(
+            bcasts,
+            vec!["192.168.1.255".to_owned(), "255.255.255.255".to_owned()]
+        );
+
+        let pkt = build_wol_magic_packet(mac);
+        assert_eq!(&pkt[..6], &[0xff; 6]);
+        for rep in 0..16 {
+            let start = 6 + rep * 6;
+            assert_eq!(&pkt[start..start + 6], &mac);
+        }
     }
 }

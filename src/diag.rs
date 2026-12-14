@@ -447,7 +447,10 @@ fn mask_ipv4_subnet_preserving(word: &str) -> String {
                     break;
                 }
                 let s = &word[p_start..j];
-                if s.parse::<u8>().is_err() {
+                if (s.len() > 1 && s.starts_with('0'))
+                    || (part == 0 && s == "0")
+                    || s.parse::<u8>().is_err()
+                {
                     valid = false;
                     break;
                 }
@@ -465,7 +468,14 @@ fn mask_ipv4_subnet_preserving(word: &str) -> String {
                 || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'.';
             let boundary_after =
                 j == bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'.');
-            if valid && octets.len() == 4 && boundary_before && boundary_after {
+            let prefix = &word[..start];
+            let is_version_kv = ["app_version=", "host_version=", "version=", "ver="]
+                .iter()
+                .any(|p| {
+                    prefix.len() >= p.len()
+                        && prefix[prefix.len() - p.len()..].eq_ignore_ascii_case(p)
+                });
+            if valid && octets.len() == 4 && boundary_before && boundary_after && !is_version_kv {
                 let full = &word[start..j];
                 if full == "127.0.0.1" || full == "0.0.0.0" {
                     res.push_str(full);
@@ -1082,5 +1092,21 @@ mod tests {
         let cleared = get_diagnostic_log_snapshot(50, false, false);
         assert_eq!(cleared.warn_error_count, 0);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scrub_upload_preserves_versions_while_masking_lan_and_wan_ips() {
+        let raw = "build 0.1.9.001 version=0.1.9.100 app_version=1.2.3.4 host_version=2.3.4.5 ver=3.4.5.6 lan=192.168.1.10:17582 wan=27.37.1.2:443 lo=127.0.0.1:17581";
+        let out = scrub_diagnostic_upload_text(raw);
+        assert!(out.contains("build 0.1.9.001"), "got: {out}");
+        assert!(out.contains("version=0.1.9.100"), "got: {out}");
+        assert!(out.contains("app_version=1.2.3.4"), "got: {out}");
+        assert!(out.contains("host_version=2.3.4.5"), "got: {out}");
+        assert!(out.contains("ver=3.4.5.6"), "got: {out}");
+        assert!(out.contains("lan=192.168.*.*:17582"), "got: {out}");
+        assert!(out.contains("wan=27.37.*.*:443"), "got: {out}");
+        assert!(out.contains("lo=127.0.0.1:17581"), "got: {out}");
+        assert!(!out.contains("192.168.1.10"), "got: {out}");
+        assert!(!out.contains("27.37.1.2"), "got: {out}");
     }
 }

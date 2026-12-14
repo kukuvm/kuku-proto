@@ -110,7 +110,13 @@ impl AnonymousCrashReportRequest {
             "kukuvm" => "kukuvm".into(),
             _ => "kuku-remote".into(),
         };
-        self.app_version = truncate_chars(&scrub_crash_text(self.app_version.trim()), 64);
+        let cleaned_ver: String = self
+            .app_version
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+            .collect();
+        self.app_version = truncate_chars(&cleaned_ver, 64);
         if self.app_version.is_empty() {
             self.app_version = crate::app_display_version();
         }
@@ -442,12 +448,17 @@ fn scrub_single_token(word: &str) -> String {
     let host_part = trimmed_v4.split(':').next().unwrap_or(trimmed_v4);
     let octs: Vec<&str> = host_part.split('.').collect();
     if octs.len() == 4
-        && octs
-            .iter()
-            .all(|o| !o.is_empty() && o.len() <= 3 && o.chars().all(|c| c.is_ascii_digit()) && o.parse::<u8>().is_ok())
+        && octs[0] != "0"
+        && octs.iter().all(|o| {
+            !o.is_empty()
+                && o.len() <= 3
+                && !(o.len() > 1 && o.starts_with('0'))
+                && o.chars().all(|c| c.is_ascii_digit())
+                && o.parse::<u8>().is_ok()
+        })
     {
-        // Keep `127.0.0.1` / `0.0.0.0`? Scrubbing private/public IPs except `127.0.0.1` keeps loopback context useful while hiding LAN/WAN IPs!
-        if host_part != "127.0.0.1" && host_part != "0.0.0.0" {
+        // Keep `127.0.0.1` loopback context useful while hiding LAN/WAN IPs.
+        if host_part != "127.0.0.1" {
             return v6_scrubbed.replace(host_part, "<IPV4>");
         }
     }
@@ -1388,5 +1399,40 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserves_four_segment_versions_while_masking_real_ipv4s() {
+        let dirty = "app 0.1.9.001 version=0.1.9.100 192.168.1.10 27.37.1.2 127.0.0.1";
+        let clean = scrub_crash_text(dirty);
+        assert!(clean.contains("0.1.9.001"), "clean={clean}");
+        assert!(clean.contains("version=0.1.9.100"), "clean={clean}");
+        assert!(clean.contains("127.0.0.1"), "clean={clean}");
+        assert!(!clean.contains("192.168.1.10"), "clean={clean}");
+        assert!(!clean.contains("27.37.1.2"), "clean={clean}");
+
+        let clean_ip_tokens = scrub_crash_text("connecting 192.168.1.10:8080 and 27.37.1.2 failed");
+        assert!(clean_ip_tokens.contains("<IPV4>:8080"), "clean={clean_ip_tokens}");
+        assert!(clean_ip_tokens.contains("and <IPV4> failed"), "clean={clean_ip_tokens}");
+
+        let req = AnonymousCrashReportRequest {
+            product: "kuku-remote".into(),
+            app_version: " 0.1.9.100-rc.1+build ".into(),
+            crash_kind: "rust_panic".into(),
+            signal_or_code: None,
+            error_summary: "panic at 0.1.9.001 while reaching 27.37.1.2".into(),
+            location: None,
+            backtrace: None,
+            uptime_secs: 1,
+            occurred_at_ms: 1_700_000_000_000,
+            consented_fields: vec![],
+            environment: None,
+            breadcrumbs: vec![],
+            user_note: None,
+        }
+        .into_sanitized();
+        assert_eq!(req.app_version, "0.1.9.100-rc.1+build");
+        assert!(req.error_summary.contains("0.1.9.001"));
+        assert!(!req.error_summary.contains("27.37.1.2"));
     }
 }
