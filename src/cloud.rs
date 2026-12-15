@@ -120,6 +120,10 @@ pub enum OtaArtifactKind {
 /// - `UiBundle` updates ONLY apply within the same `X.Y.Z` baseline (`0.1.8.00xx` minor builds) AND
 ///   when `required_ipc_abi == client_ipc_abi`. Crossing `X.Y.Z` (`0.1.9.xxxx` major/patch release)
 ///   or bumping `required_ipc_abi` requires upgrading native `CorePatch` or the full baseline installer.
+fn default_ota_allow_rollback() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedClientOtaArtifact {
     pub id: String,
@@ -137,6 +141,8 @@ pub struct SignedClientOtaArtifact {
     pub file_size_bytes: u64,
     #[serde(default = "default_ota_enabled")]
     pub enabled: bool,
+    #[serde(default = "default_ota_allow_rollback")]
+    pub allow_rollback: bool,
     pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub signature_hex: String,
@@ -263,6 +269,10 @@ pub struct ClientOtaManifestResponse {
     /// can display release notes immediately before downloading.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_changelog: Option<PublicChangelogEntry>,
+    /// Whether manual single-step OTA rollback from this update is permitted (defaults to `true`;
+    /// emergency security updates may set this to `false`).
+    #[serde(default = "default_ota_allow_rollback")]
+    pub allow_rollback: bool,
 }
 
 /// Ed25519-signed immutable binary update manifest pushed from `KuKu Cloud` to Official and
@@ -1465,6 +1475,10 @@ pub struct CloudDeleteAccountRequest {
     pub password: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshDeviceRegistration {
     pub device_id: String,
@@ -1480,6 +1494,8 @@ pub struct MeshDeviceRegistration {
     pub lan_addrs: Vec<String>,
     #[serde(default)]
     pub wan_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wol_enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wol_macs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1508,6 +1524,8 @@ pub struct MeshNodeSummary {
     pub lan_addrs: Vec<String>,
     #[serde(default)]
     pub wan_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub wol_enabled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wol_macs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1518,6 +1536,14 @@ pub struct MeshNodeSummary {
     pub last_seen_ms: u64,
     #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
     pub ext: KrpExtBag,
+}
+
+impl MeshNodeSummary {
+    /// Returns `true` only when the controlled host has explicitly configured and enabled WoL
+    /// with at least one normalized hardware MAC address.
+    pub fn is_wol_ready(&self) -> bool {
+        self.wol_enabled && !self.wol_macs.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2581,6 +2607,21 @@ mod self_hosted_relay_schema_tests {
             let start = 6 + rep * 6;
             assert_eq!(&pkt[start..start + 6], &mac);
         }
+
+        let summary_json = r#"{
+            "device_id":"d1","user_id":"u1","display_name":"Win","os_platform":"windows",
+            "node_kind":"windows_desktop","online":false,"krp_port":17582,
+            "wol_macs":["AA:BB:CC:DD:EE:FF"],"requires_pin":false,"targets":[],"last_seen_ms":1
+        }"#;
+        let parsed_default: MeshNodeSummary = serde_json::from_str(summary_json).unwrap();
+        assert!(!parsed_default.wol_enabled);
+        assert!(!parsed_default.is_wol_ready());
+
+        let mut ready = parsed_default;
+        ready.wol_enabled = true;
+        assert!(ready.is_wol_ready());
+        ready.wol_macs.clear();
+        assert!(!ready.is_wol_ready());
     }
 
     #[test]
