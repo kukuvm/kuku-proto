@@ -1763,6 +1763,292 @@ pub enum DeviceTrustMode {
     #[default]
     Trusted,
     Temporary,
+    PivPortable,
+}
+
+/// Derives the deterministic single-slot logical device ID for a bound PIV hardware key so
+/// roaming across multiple office PCs never pollutes user device quotas (`docs/22` §5.4).
+pub fn derive_piv_portable_device_id(key_id: &str) -> String {
+    let digest = Sha256::digest(format!("kuku-piv-dev-v1:{}", key_id.trim()).as_bytes());
+    format!("piv-{}", hex_encode(&digest[..8]))
+}
+
+/// Returns `true` when `device_id` matches the deterministic `"piv-<16hex>"` format.
+pub fn is_piv_portable_device_id(device_id: &str) -> bool {
+    let trimmed = device_id.trim();
+    trimmed.starts_with("piv-")
+        && trimmed.len() == 20
+        && trimmed[4..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Normalizes an HTTP/HTTPS origin for domain-bound PIV challenge signing (`docs/22` §4.4).
+pub fn normalize_piv_cloud_origin(cloud_origin: &str) -> String {
+    let trimmed = cloud_origin.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let host = rest.split(['/', '?']).next().unwrap_or("").trim();
+        format!("{}://{}", scheme.to_ascii_lowercase(), host.to_ascii_lowercase())
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Builds the canonical message string whose SHA-256 digest is signed by PIV Slot `9A`/`82`
+/// during login/renewal (allowing `ring::signature::UnparsedPublicKey::verify` on `KuKu Cloud`
+/// to verify raw hardware `GENERAL AUTHENTICATE` signatures over `SHA256(message)` directly).
+pub fn canonical_piv_auth_message(
+    cloud_origin: &str,
+    challenge_id: &str,
+    server_nonce: &str,
+    client_nonce: &str,
+    portable_device_id: &str,
+    pub_fp: &str,
+) -> String {
+    format!(
+        "kuku-piv-auth-v1\n{}\n{}\n{}\n{}\n{}\n{}",
+        normalize_piv_cloud_origin(cloud_origin),
+        challenge_id.trim(),
+        server_nonce.trim(),
+        client_nonce.trim(),
+        portable_device_id.trim(),
+        pub_fp.trim().to_ascii_lowercase(),
+    )
+}
+
+/// Computes the canonical SHA-256 digest signed by PIV Slot `9A`/`82` during login/renewal.
+pub fn canonical_piv_auth_transcript(
+    cloud_origin: &str,
+    challenge_id: &str,
+    server_nonce: &str,
+    client_nonce: &str,
+    portable_device_id: &str,
+    pub_fp: &str,
+) -> [u8; 32] {
+    let payload = canonical_piv_auth_message(
+        cloud_origin,
+        challenge_id,
+        server_nonce,
+        client_nonce,
+        portable_device_id,
+        pub_fp,
+    );
+    let digest = Sha256::digest(payload.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// Builds the canonical Proof-of-Possession message signed during PIV enrollment.
+pub fn canonical_piv_enroll_message(
+    user_id: &str,
+    enroll_nonce: &str,
+    auth_pubkey_hex: &str,
+    km_pubkey_hex: &str,
+) -> String {
+    format!(
+        "kuku-piv-enroll-v1\n{}\n{}\n{}\n{}",
+        user_id.trim(),
+        enroll_nonce.trim(),
+        auth_pubkey_hex.trim().to_ascii_lowercase(),
+        km_pubkey_hex.trim().to_ascii_lowercase(),
+    )
+}
+
+/// Computes the canonical SHA-256 Proof-of-Possession digest signed by PIV Slot `9A`/`82` during enrollment.
+pub fn canonical_piv_enroll_transcript(
+    user_id: &str,
+    enroll_nonce: &str,
+    auth_pubkey_hex: &str,
+    km_pubkey_hex: &str,
+) -> [u8; 32] {
+    let payload = canonical_piv_enroll_message(user_id, enroll_nonce, auth_pubkey_hex, km_pubkey_hex);
+    let digest = Sha256::digest(payload.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PivEnrollStartRequest {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivEnrollStartResponse {
+    pub enroll_nonce: String,
+    pub expires_at_ms: u64,
+    pub recommended_auth_slot: String,
+    pub recommended_km_slot: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivEnrollFinishRequest {
+    pub enroll_nonce: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub auth_slot: String,
+    #[serde(default)]
+    pub key_mgmt_slot: String,
+    #[serde(default)]
+    pub algorithm: String,
+    pub auth_pubkey_hex: String,
+    pub km_pubkey_hex: String,
+    pub pop_signature_hex: String,
+    #[serde(default)]
+    pub attestation_vendor: String,
+    #[serde(default)]
+    pub touch_policy: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivCredentialSummary {
+    pub key_id: String,
+    pub label: String,
+    pub auth_slot: String,
+    pub key_mgmt_slot: String,
+    pub algorithm: String,
+    pub auth_pubkey_fp_hex: String,
+    pub km_pubkey_hex: String,
+    pub attestation_vendor: String,
+    pub touch_policy: String,
+    pub status: String,
+    pub created_at_ms: u64,
+    pub last_used_at_ms: u64,
+    pub last_used_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivEnrollFinishResponse {
+    pub credential: PivCredentialSummary,
+    pub cert_der_b64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivChallengeRequest {
+    pub key_id: String,
+    pub portable_device_id: String,
+    pub client_nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivChallengeResponse {
+    pub challenge_id: String,
+    pub server_nonce: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivVerifyRequest {
+    pub challenge_id: String,
+    pub key_id: String,
+    pub portable_device_id: String,
+    pub client_nonce: String,
+    pub signature_hex: String,
+    #[serde(default)]
+    pub host_label: String,
+    #[serde(default)]
+    pub os_platform: String,
+    #[serde(default)]
+    pub public_key_hex: String,
+    #[serde(default)]
+    pub trust_mode: DeviceTrustMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PivRenewRequest {
+    pub key_id: String,
+    pub challenge_id: String,
+    pub client_nonce: String,
+    pub signature_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PivRevokeRequest {
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncPolicy {
+    #[default]
+    PivOrPassphrase,
+    HardwareOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncKeyslotKind {
+    PivEcdhP256,
+    Argon2idPassphrase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncKeyslotEntry {
+    pub slot_id: String,
+    pub kind: SyncKeyslotKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piv_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piv_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_pub_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_m_kib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_t: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_p: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_salt_hex: Option<String>,
+    pub wrapped_sync_dek: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SyncKeyringPayload {
+    pub keyring_version: u32,
+    #[serde(default)]
+    pub sync_policy: SyncPolicy,
+    #[serde(default)]
+    pub pending_dek_rotation: bool,
+    #[serde(default)]
+    pub keyslots: Vec<SyncKeyslotEntry>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPrefField {
+    pub value: serde_json::Value,
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub rev: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SyncPrefsV2Payload {
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub fields: std::collections::BTreeMap<String, SyncPrefField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct EncryptedVaultSyncPayload {
+    pub revision: u64,
+    pub keyring_version: u32,
+    pub ciphertext_b64: String,
+    #[serde(default)]
+    pub payload_sha256: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptedVaultSyncConflict {
+    pub error: String,
+    pub current: EncryptedVaultSyncPayload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2120,6 +2406,18 @@ pub enum SignalEnvelope {
         #[serde(default)]
         reason: String,
     },
+    /// Pushed by `KuKu Cloud` to remaining online hosts whenever a peer device is kicked,
+    /// removed, or revoked so controlled hosts immediately sever any active KRP session
+    /// from that controller and revoke its local trusted-controller entry & stale offline lease.
+    PeerDeviceRevoked {
+        revoked_device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revoked_pubkey_hex: Option<String>,
+        #[serde(default)]
+        reason: String,
+        #[serde(default)]
+        revoked_at_ms: u64,
+    },
     /// Sent by a Host or Controller over `/v1/signal` to attest raw encrypted bytes sent/received
     /// across a relay session, defeating byte-inflation attacks by untrusted community relay nodes.
     RelayTrafficReceipt {
@@ -2141,6 +2439,21 @@ pub enum SignalEnvelope {
         broadcast_addrs: Vec<String>,
         #[serde(default)]
         lan_addrs: Vec<String>,
+    },
+    /// Broadcast when encrypted Plane B vault or keyring advances so active devices pull/merge.
+    VaultSyncUpdated {
+        revision: u64,
+        keyring_version: u32,
+        #[serde(default)]
+        updated_at_ms: u64,
+    },
+    /// Broadcast immediately when a user revokes a PIV hardware key in Control Center.
+    PivKeyRevoked {
+        key_id: String,
+        #[serde(default)]
+        revoked_at_ms: u64,
+        #[serde(default)]
+        reason: String,
     },
     Error {
         code: String,
@@ -2268,5 +2581,43 @@ mod self_hosted_relay_schema_tests {
             let start = 6 + rep * 6;
             assert_eq!(&pkt[start..start + 6], &mac);
         }
+    }
+
+    #[test]
+    fn piv_portable_device_id_and_transcript_are_deterministic() {
+        let dev_id = derive_piv_portable_device_id("pivk_01JABC123");
+        assert!(is_piv_portable_device_id(&dev_id));
+        assert_eq!(dev_id, derive_piv_portable_device_id("  pivk_01JABC123  "));
+        assert!(!is_piv_portable_device_id("dev-win-1"));
+
+        let d1 = canonical_piv_auth_transcript(
+            "HTTPS://API.KUKUVM.COM/",
+            "ch-1",
+            "sn-1",
+            "cn-1",
+            &dev_id,
+            "AABB",
+        );
+        let d2 = canonical_piv_auth_transcript(
+            "https://api.kukuvm.com/v1/auth/piv",
+            "ch-1",
+            "sn-1",
+            "cn-1",
+            &dev_id,
+            "aabb",
+        );
+        assert_eq!(d1, d2);
+        let d3 = canonical_piv_auth_transcript(
+            "https://evil.example.com",
+            "ch-1",
+            "sn-1",
+            "cn-1",
+            &dev_id,
+            "aabb",
+        );
+        assert_ne!(d1, d3);
+
+        let mode: DeviceTrustMode = serde_json::from_str("\"piv_portable\"").unwrap();
+        assert_eq!(mode, DeviceTrustMode::PivPortable);
     }
 }

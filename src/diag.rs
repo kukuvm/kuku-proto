@@ -47,6 +47,19 @@ static DIAG_VERBOSE_CACHED: std::sync::atomic::AtomicBool =
 static DIAG_VERBOSE_LAST_POLL_SECS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static DIAG_VERBOSE_FLAG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static DIAG_MEMORY_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Enables or disables memory-only diagnostic logging (used by USB Portable Mode so no log
+/// files are written to host `%TEMP%` or USB flash unless explicitly exported).
+pub fn set_diag_memory_only(memory_only: bool) {
+    DIAG_MEMORY_ONLY.store(memory_only, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Returns `true` when diagnostic logs are restricted to the in-memory ring buffer only.
+pub fn is_diag_memory_only() -> bool {
+    DIAG_MEMORY_ONLY.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 fn parse_verbose_env_flag() -> bool {
     for key in ["KUKU_DIAG_VERBOSE", "KUKU_LOG"] {
@@ -661,16 +674,17 @@ fn emit_formatted_line(inner: &mut DiagInner, level: DiagLevel, category: &str, 
         inner.sticky_alerts.push_back(line.clone());
     }
 
-    append_line_with_rotation(&inner.primary_dir, &line);
-    if let Some(ref ext) = inner.android_mirror_dir {
-        append_line_with_rotation(ext, &line);
+    if !is_diag_memory_only() {
+        append_line_with_rotation(&inner.primary_dir, &line);
+        if let Some(ref ext) = inner.android_mirror_dir {
+            append_line_with_rotation(ext, &line);
+        }
+        inner.write_count = inner.write_count.saturating_add(1);
+        if inner.write_count.is_multiple_of(GC_EVERY_N_WRITES) {
+            run_gc(inner);
+        }
     }
     mirror_to_android_logcat(level, category, clean_msg);
-
-    inner.write_count = inner.write_count.saturating_add(1);
-    if inner.write_count.is_multiple_of(GC_EVERY_N_WRITES) {
-        run_gc(inner);
-    }
 }
 
 fn flush_dedup_streak(inner: &mut DiagInner) {
@@ -684,9 +698,16 @@ fn flush_dedup_streak(inner: &mut DiagInner) {
 /// Initializes the global auto-rotating diagnostic logger, hydrates previous-session rings,
 /// runs 7-day startup GC, and installs the zero-dependency `tracing` subscriber bridge.
 pub fn init_diagnostic_logger(product: &str, app_version: &str, data_dir: &Path) {
+    let memory_only = is_diag_memory_only();
     let primary_dir = data_dir.join("diagnostics");
-    let _ = fs::create_dir_all(&primary_dir);
-    let (android_mirror_dir, android_pkg_id) = resolve_android_external_diag_dir(data_dir);
+    if !memory_only {
+        let _ = fs::create_dir_all(&primary_dir);
+    }
+    let (android_mirror_dir, android_pkg_id) = if memory_only {
+        (None, None)
+    } else {
+        resolve_android_external_diag_dir(data_dir)
+    };
 
     let mut inner = DiagInner {
         product: product.to_owned(),
@@ -700,8 +721,10 @@ pub fn init_diagnostic_logger(product: &str, app_version: &str, data_dir: &Path)
         last_dedup: None,
         write_count: 0,
     };
-    run_gc(&inner);
-    hydrate_rings_from_disk(&mut inner);
+    if !memory_only {
+        run_gc(&inner);
+        hydrate_rings_from_disk(&mut inner);
+    }
 
     let verbose_flag = inner.primary_dir.join(VERBOSE_FLAG_NAME);
     let initial_flag_verbose = verbose_flag.exists();

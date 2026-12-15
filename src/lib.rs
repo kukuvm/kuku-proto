@@ -32,9 +32,13 @@ pub use cloud::{
     CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest, CloudRegisterRequest,
     CloudRemoteDeviceSignOutRequest, CloudResetPasswordRequest, CloudUpdateProfileRequest,
     CloudUserProfileResponse, DEFAULT_OFFICIAL_CLOUD_URL, DEFAULT_REMOTE_CONTROL_CENTER_URL,
-    DEFAULT_VM_CONTROL_CENTER_URL, DeviceMeshLease, DeviceTrustMode, FeedbackScreenshotUpload,
+    DEFAULT_VM_CONTROL_CENTER_URL, DeviceMeshLease, DeviceTrustMode, EncryptedVaultSyncConflict,
+    EncryptedVaultSyncPayload, FeedbackScreenshotUpload,
     FeedbackSystemDiagnostics, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
     MeshNodeSummary, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, OfficialRelayNodeCert, OtaArtifactKind,
+    PivChallengeRequest, PivChallengeResponse, PivCredentialSummary, PivEnrollFinishRequest,
+    PivEnrollFinishResponse, PivEnrollStartRequest, PivEnrollStartResponse, PivRenewRequest,
+    PivRevokeRequest, PivVerifyRequest,
     PublicChangelogEntry, PublicOAuthProviderBrief, RELAY_DEFAULT_NODE_PORT,
     RELAY_UPDATE_TRACK_CONTRIBUTED, RELAY_UPDATE_TRACK_OFFICIAL, RelayNodeOwnership,
     RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket, RelayTrafficReceiptRequest,
@@ -43,10 +47,16 @@ pub use cloud::{
     SelfHostedPunchRequest, SelfHostedPunchResponse, SelfHostedRelayNode,
     SelfHostedSignalEnvelope, SignalEnvelope, SignedClientOtaArtifact,
     SignedCloudEndpointDirective,
-    SignedRelayUpdateManifest, TransportPathKind, WakeOnLanHttpRequest, WakeOnLanHttpResponse,
-    account_hint_for_user, derive_peer_code,
+    SignedRelayUpdateManifest, SyncKeyringPayload, SyncKeyslotEntry, SyncKeyslotKind,
+    SyncPolicy, SyncPrefField, SyncPrefsV2Payload, TransportPathKind, WakeOnLanHttpRequest,
+    WakeOnLanHttpResponse,
+    account_hint_for_user, canonical_piv_auth_message, canonical_piv_auth_transcript,
+    canonical_piv_enroll_message, canonical_piv_enroll_transcript,
+    derive_peer_code, derive_piv_portable_device_id,
     format_peer_code, hex_decode_vec, hex_encode, hmac_sha256_hex, is_newer_semver,
-    is_same_major_minor_patch, normalize_peer_code, normalize_private_node_ws_url,
+    is_piv_portable_device_id,
+    is_same_major_minor_patch, normalize_peer_code, normalize_piv_cloud_origin,
+    normalize_private_node_ws_url,
     parse_semver_triple, parse_version_quad, private_node_scope_id,
     resolve_control_center_origin_for_product, sha256_hex_str, split_relay_substream_sid,
     validate_self_hosted_access_key, ws_to_http_base,
@@ -62,8 +72,9 @@ pub use crash::{
 pub use crash::{run_crash_watchdog_blocking, spawn_detached_crash_watchdog};
 pub use diag::{
     DIAG_LOG_ANDROID_TAG, DiagLevel, DiagnosticLogSnapshot, clear_diagnostic_logs,
-    get_diagnostic_log_snapshot, init_diagnostic_logger, is_diag_verbose, record_diag,
-    record_diag_verbose, scrub_diagnostic_local_text, scrub_diagnostic_upload_text,
+    get_diagnostic_log_snapshot, init_diagnostic_logger, is_diag_memory_only, is_diag_verbose,
+    record_diag, record_diag_verbose, scrub_diagnostic_local_text, scrub_diagnostic_upload_text,
+    set_diag_memory_only,
 };
 pub use ext::{
     KRP_EXT_PROTO_VERSION, KrpExtBag, KrpExtPayload, MAX_DIRECTORY_EXT_BYTES,
@@ -127,6 +138,110 @@ pub const KRP_HELLO_FLAG_SUPPORTS_HANDOFF: u32 = 1 << 0;
 /// Handshake flow bit indicating [`KrpRpcRequest::Hello::handoff_token`] should be verified for
 /// zero-prompt in-session update resume (`v0.1.8.0071+`).
 pub const KRP_HELLO_FLAG_HANDOFF_RESUME: u32 = 1 << 1;
+
+/// Bulk media & file-chunk cipher tier negotiated over `Hello` -> `Welcome` for physical Direct
+/// LAN / P2P links (`docs/08` §5.2):
+/// - [`DirectCipherMode::Full`] (`#[default]` for wire backward-compatibility): Full-payload
+///   `ChaCha20-Poly1305` AEAD (`0x7F` on WS, `b"KU"` on `KRP-UDP`). **Unconditionally locked on all
+///   Official, Community-Contributed, Private Self-Hosted, `KRP-HTTP v1`, and proxy-tunneled links.**
+/// - [`DirectCipherMode::Weak`] (default preference on LAN & Direct P2P): Selective prefix AEAD
+///   (`0x7D` first `<= 256B` on WS, `b"KW"` first `<= 64B` single block on Direct UDP) for bulk
+///   video/audio/cursor/file-chunk frames, while control RPCs, input, PTY terminal, and TCP port
+///   mapping remain 100% `0x7F` / `b"KU"` Full AEAD.
+/// - [`DirectCipherMode::None`] (explicit opt-in; Scheme B defaults to LAN-only unless WAN P2P
+///   unencrypted is explicitly allowed): Post-`Welcome` bulk video/audio/cursor/file-chunk frames
+///   use zero-encryption framing (`0x7C` on WS, `b"KC"` on Direct UDP), while handshake, auth,
+///   control RPCs, input, PTY terminal, and TCP port mapping remain 100% `0x7F` / `b"KU"` Full AEAD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectCipherMode {
+    #[default]
+    Full,
+    Weak,
+    None,
+}
+
+impl DirectCipherMode {
+    /// Parses user/controller direct encryption preference (defaults to [`Self::Weak`] when empty/unknown).
+    pub fn parse_pref(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" | "aead" | "strict" => Self::Full,
+            "none" | "clear" | "off" | "unencrypted" => Self::None,
+            _ => Self::Weak,
+        }
+    }
+
+    /// Parses host-side minimum direct encryption floor (defaults to [`Self::None`] when empty/unknown
+    /// so controllers may select `Weak` or `None` unless the host enforces a stricter floor).
+    pub fn parse_min_floor(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" | "aead" | "strict" => Self::Full,
+            "weak" | "light" | "prefix" => Self::Weak,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Weak => "weak",
+            Self::None => "none",
+        }
+    }
+
+    pub const fn security_rank(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Weak => 1,
+            Self::Full => 2,
+        }
+    }
+
+    /// Returns the stricter (higher-security) cipher tier (`Full > Weak > None`).
+    pub const fn max_security(self, other: Self) -> Self {
+        if self.security_rank() >= other.security_rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// Resolves effective direct cipher under Scheme B (`None` allowed on LAN by default, clamped
+    /// to `Weak` on WAN P2P unless `allow_wan_p2p_unencrypted == true`) and clamped by `host_min_floor`.
+    pub const fn resolve_for_direct(
+        controller_pref: Self,
+        is_lan_direct: bool,
+        allow_wan_p2p_unencrypted: bool,
+        host_min_floor: Self,
+    ) -> Self {
+        let scoped_pref = match controller_pref {
+            Self::None if !is_lan_direct && !allow_wan_p2p_unencrypted => Self::Weak,
+            other => other,
+        };
+        scoped_pref.max_security(host_min_floor)
+    }
+
+    /// Resolves session-immutable effective cipher across all routes: any relay or proxy-tunneled
+    /// route unconditionally returns [`Self::Full`].
+    pub const fn resolve_effective(
+        is_relay_or_proxied: bool,
+        controller_pref: Self,
+        is_lan_direct: bool,
+        allow_wan_p2p_unencrypted: bool,
+        host_min_floor: Self,
+    ) -> Self {
+        if is_relay_or_proxied {
+            Self::Full
+        } else {
+            Self::resolve_for_direct(
+                controller_pref,
+                is_lan_direct,
+                allow_wan_p2p_unencrypted,
+                host_min_floor,
+            )
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum KrpError {
@@ -1050,6 +1165,10 @@ pub enum KrpRpcRequest {
         /// Short-lived (15s TTL) single-use session handoff token issued in [`KrpRpcMessage::HostUpdatingHandoff`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         handoff_token: Option<String>,
+        /// Controller's preferred bulk-media cipher tier for physical Direct LAN/P2P connections.
+        /// Always forced to `Some(DirectCipherMode::Full)` when `via_relay` or `via_proxy` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_direct_cipher: Option<DirectCipherMode>,
     },
     /// Submits a transcript-bound dynamic security code or custom password while `AuthPending` is active.
     SubmitAuth {
@@ -1673,6 +1792,10 @@ pub enum KrpRpcMessage {
         /// Whether this host supports in-session remote OTA check/trigger (`CheckRemoteSelfUpdate` / `TriggerRemoteSelfUpdate`).
         #[serde(default)]
         supports_remote_ota: bool,
+        /// Session-immutable bulk-media cipher tier selected by the host (`Full` on all relays and
+        /// legacy peers; `Full` / `Weak` / `None` on verified physical Direct LAN/P2P sockets).
+        #[serde(default)]
+        selected_direct_cipher: DirectCipherMode,
     },
     /// Emitted when `Hello.interactive_auth == true` and the host requires non-same-account verification:
     /// allows simultaneous manual `[同意]` on the host's top-right guard indicator AND PIN/password entry on the controller.
@@ -2982,5 +3105,84 @@ mod tests {
             }
             other => panic!("expected TcpTunnelProbeResult, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn direct_cipher_mode_scheme_b_and_relay_lock_rules() {
+        assert_eq!(DirectCipherMode::default(), DirectCipherMode::Full);
+        assert_eq!(DirectCipherMode::parse_pref(""), DirectCipherMode::Weak);
+        assert_eq!(DirectCipherMode::parse_pref("weak"), DirectCipherMode::Weak);
+        assert_eq!(DirectCipherMode::parse_pref("none"), DirectCipherMode::None);
+        assert_eq!(DirectCipherMode::parse_pref("full"), DirectCipherMode::Full);
+
+        assert_eq!(DirectCipherMode::parse_min_floor(""), DirectCipherMode::None);
+        assert_eq!(DirectCipherMode::parse_min_floor("weak"), DirectCipherMode::Weak);
+        assert_eq!(DirectCipherMode::parse_min_floor("full"), DirectCipherMode::Full);
+
+        // Relay or proxy-tunneled routes unconditionally lock to Full regardless of preferences.
+        assert_eq!(
+            DirectCipherMode::resolve_effective(
+                true,
+                DirectCipherMode::None,
+                true,
+                true,
+                DirectCipherMode::None,
+            ),
+            DirectCipherMode::Full
+        );
+
+        // Scheme B: None on LAN -> None; None on WAN P2P -> Weak unless explicitly allowed.
+        assert_eq!(
+            DirectCipherMode::resolve_effective(
+                false,
+                DirectCipherMode::None,
+                true,
+                false,
+                DirectCipherMode::None,
+            ),
+            DirectCipherMode::None
+        );
+        assert_eq!(
+            DirectCipherMode::resolve_effective(
+                false,
+                DirectCipherMode::None,
+                false,
+                false,
+                DirectCipherMode::None,
+            ),
+            DirectCipherMode::Weak
+        );
+        assert_eq!(
+            DirectCipherMode::resolve_effective(
+                false,
+                DirectCipherMode::None,
+                false,
+                true,
+                DirectCipherMode::None,
+            ),
+            DirectCipherMode::None
+        );
+
+        // Host minimum direct encryption floor clamps Weak/None upward.
+        assert_eq!(
+            DirectCipherMode::resolve_effective(
+                false,
+                DirectCipherMode::None,
+                true,
+                true,
+                DirectCipherMode::Weak,
+            ),
+            DirectCipherMode::Weak
+        );
+        assert_eq!(
+            DirectCipherMode::resolve_effective(
+                false,
+                DirectCipherMode::Weak,
+                true,
+                true,
+                DirectCipherMode::Full,
+            ),
+            DirectCipherMode::Full
+        );
     }
 }
