@@ -131,6 +131,12 @@ pub const DEFAULT_KRP_PORT: u16 = 17582;
 pub const DEFAULT_DISCOVERY_UDP_PORT: u16 = 17588;
 pub const APK_UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 pub const APK_UPLOAD_CHUNK_SIZE: usize = APK_UPLOAD_CHUNK_BYTES;
+/// Maximum raw PNG payload size (`4 MiB` -> `~5.33 MiB` base64) for desktop clipboard image sync,
+/// leaving safe headroom beneath the `8 MiB` Relay WebSocket & HTTP Relay single-frame ceiling.
+pub const MAX_CLIPBOARD_IMAGE_PNG_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on base64-encoded UTF-8 string length corresponding to [`MAX_CLIPBOARD_IMAGE_PNG_BYTES`].
+pub const MAX_CLIPBOARD_IMAGE_PNG_BASE64_LEN: usize =
+    MAX_CLIPBOARD_IMAGE_PNG_BYTES.div_ceil(3) * 4;
 
 /// Controller capability bit advertised in [`KrpRpcRequest::Hello::hello_flags`] indicating it can
 /// hold the last video frame and seamlessly reconnect during `HostUpdatingHandoff`.
@@ -727,7 +733,7 @@ impl TargetCapabilities {
             node_kind: kind,
             media: MediaCapabilities {
                 codecs,
-                supports_yuv444: false,
+                supports_yuv444: true,
                 supports_audio_capture: matches!(
                     kind,
                     RemoteNodeKind::MacOsDesktop | RemoteNodeKind::WindowsDesktop
@@ -801,7 +807,7 @@ impl TargetCapabilities {
             node_kind: RemoteNodeKind::LinuxServer,
             media: MediaCapabilities {
                 codecs: Vec::new(),
-                supports_yuv444: false,
+                supports_yuv444: true,
                 supports_audio_capture: false,
                 max_refresh_rate: 0,
                 ext: KrpExtBag::new(),
@@ -1169,6 +1175,10 @@ pub enum KrpRpcRequest {
         /// Always forced to `Some(DirectCipherMode::Full)` when `via_relay` or `via_proxy` is true.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preferred_direct_cipher: Option<DirectCipherMode>,
+        /// Optional expected target `host_id` for Direct LAN/P2P dials so a colliding wrong host
+        /// immediately returns `host_identity_mismatch` before checking PIN or counting brute-force strikes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_host_id: Option<String>,
     },
     /// Submits a transcript-bound dynamic security code or custom password while `AuthPending` is active.
     SubmitAuth {
@@ -1295,6 +1305,11 @@ pub enum KrpRpcRequest {
         target_id: String,
         text: String,
     },
+    /// Writes a lossless PNG bitmap (`<= MAX_CLIPBOARD_IMAGE_PNG_BYTES`) into the controlled OS image clipboard.
+    SetClipboardImage {
+        target_id: String,
+        image_png_base64: String,
+    },
     /// Queries unified clipboard bundle (UTF-8 text + copied file paths + OS sequence counter).
     GetClipboardBundle {
         target_id: String,
@@ -1342,6 +1357,9 @@ pub enum KrpRpcRequest {
         /// locks stream cadence to the user's chosen `max_fps`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dynamic_fps: Option<bool>,
+        /// Optional lossless-chroma dual-H.264 YUV 4:4:4 toggle (`true` = Main 4:2:0 + Aux chroma).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        yuv444: Option<bool>,
     },
     /// Dispatches an OS-level shortcut combo (e.g. `alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`).
     SendKeyCombo {
@@ -1861,6 +1879,8 @@ pub enum KrpRpcMessage {
         /// (`None` when `updated_at_ms == 0`), providing clock-skew immunity across devices.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         age_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_png_base64: Option<String>,
     },
     ThumbnailFrame {
         target_id: String,
@@ -2180,6 +2200,29 @@ mod tests {
         assert_eq!(ack_dec, ack);
         assert!(ack_dec.requests_keyframe());
 
+        assert_eq!(VideoFrameCodec::from_u8(8), Some(VideoFrameCodec::H264Yuv444Dual));
+        assert_eq!(VideoFrameCodec::H264Yuv444Dual as u8, 8);
+        let yuv_hdr = VideoFrameHeader {
+            codec: VideoFrameCodec::H264Yuv444Dual,
+            keyframe: true,
+            yuv444: true,
+            source_id: 0,
+            rotation_deg: 0,
+            width: 2560,
+            height: 1440,
+            seq: 9,
+            payload_len: 4,
+        };
+        let yuv_raw = yuv_hdr.encode_with_payload(&[1, 2, 3, 4]);
+        let (yuv_dec, yuv_body) = VideoFrameHeader::decode_packet(&yuv_raw).unwrap();
+        assert_eq!(yuv_dec, yuv_hdr);
+        assert_eq!(yuv_body, &[1, 2, 3, 4]);
+        let codec_json = serde_json::to_string(&VideoFrameCodec::H264Yuv444Dual).unwrap();
+        assert_eq!(
+            serde_json::from_str::<VideoFrameCodec>(&codec_json).unwrap(),
+            VideoFrameCodec::H264Yuv444Dual
+        );
+
         let ack_ext = VideoFrameAck {
             acked_seq: 99,
             flags: 0,
@@ -2386,6 +2429,7 @@ mod tests {
             seq: 1,
             updated_at_ms: 1_765_000_000_000,
             age_ms: Some(2_400),
+            image_png_base64: None,
         };
         let msg_json = serde_json::to_string(&clip_msg).unwrap();
         assert!(msg_json.contains("clipboard_data"));
@@ -2419,6 +2463,7 @@ mod tests {
                 seq,
                 updated_at_ms,
                 age_ms,
+                image_png_base64,
                 ..
             } => {
                 assert_eq!(text, "legacy");
@@ -2426,6 +2471,55 @@ mod tests {
                 assert_eq!(seq, 0);
                 assert_eq!(updated_at_ms, 0);
                 assert_eq!(age_ms, None);
+                assert_eq!(image_png_base64, None);
+            }
+            _ => panic!("expected ClipboardData"),
+        }
+
+        let img_req = KrpRpcRequest::SetClipboardImage {
+            target_id: "primary".into(),
+            image_png_base64: "iVBORw0KGgo=".into(),
+        };
+        let img_req_json = serde_json::to_string(&img_req).unwrap();
+        assert!(img_req_json.contains("set_clipboard_image"));
+        match serde_json::from_str::<KrpRpcRequest>(&img_req_json).unwrap() {
+            KrpRpcRequest::SetClipboardImage {
+                target_id,
+                image_png_base64,
+            } => {
+                assert_eq!(target_id, "primary");
+                assert_eq!(image_png_base64, "iVBORw0KGgo=");
+            }
+            _ => panic!("expected SetClipboardImage"),
+        }
+        let img_msg = KrpRpcMessage::ClipboardData {
+            target_id: "primary".into(),
+            text: String::new(),
+            files: Vec::new(),
+            kind: Some("image".into()),
+            seq: 42,
+            updated_at_ms: 1_765_000_000_500,
+            age_ms: Some(15),
+            image_png_base64: Some("iVBORw0KGgo=".into()),
+        };
+        let img_msg_json = serde_json::to_string(&img_msg).unwrap();
+        assert!(img_msg_json.contains("image_png_base64"));
+        match serde_json::from_str::<KrpRpcMessage>(&img_msg_json).unwrap() {
+            KrpRpcMessage::ClipboardData {
+                target_id,
+                kind,
+                seq,
+                updated_at_ms,
+                age_ms,
+                image_png_base64,
+                ..
+            } => {
+                assert_eq!(target_id, "primary");
+                assert_eq!(kind.as_deref(), Some("image"));
+                assert_eq!(seq, 42);
+                assert_eq!(updated_at_ms, 1_765_000_000_500);
+                assert_eq!(age_ms, Some(15));
+                assert_eq!(image_png_base64.as_deref(), Some("iVBORw0KGgo="));
             }
             _ => panic!("expected ClipboardData"),
         }
@@ -2678,6 +2772,42 @@ mod tests {
                 .unwrap()
                 .supports_multi_display_streams
         );
+        assert!(new_caps.media.supports_yuv444);
+        assert!(
+            TargetCapabilities::for_linux_server("user_home", McpTargetCapabilities::default())
+                .media
+                .supports_yuv444
+        );
+        assert!(!TargetCapabilities::for_kukuvm_instance(true, 120).media.supports_yuv444);
+        assert!(!TargetCapabilities::for_physical_android_phone(120).media.supports_yuv444);
+
+        let legacy_sq: KrpRpcRequest = serde_json::from_value(serde_json::json!({
+            "method": "set_stream_quality",
+            "params": {
+                "target_id": "display-0",
+                "preset": "auto"
+            }
+        }))
+        .unwrap();
+        match legacy_sq {
+            KrpRpcRequest::SetStreamQuality { yuv444, .. } => assert_eq!(yuv444, None),
+            other => panic!("expected SetStreamQuality, got {other:?}"),
+        }
+        let yuv_sq = KrpRpcRequest::SetStreamQuality {
+            target_id: "display-0".into(),
+            preset: StreamQualityPreset::Ultra,
+            max_fps: Some(60),
+            max_height_px: None,
+            bitrate_kbps: None,
+            dynamic_fps: None,
+            yuv444: Some(true),
+        };
+        let yuv_sq_json = serde_json::to_string(&yuv_sq).unwrap();
+        assert!(yuv_sq_json.contains("\"yuv444\":true"));
+        match serde_json::from_str::<KrpRpcRequest>(&yuv_sq_json).unwrap() {
+            KrpRpcRequest::SetStreamQuality { yuv444, .. } => assert_eq!(yuv444, Some(true)),
+            other => panic!("expected SetStreamQuality, got {other:?}"),
+        }
         let hm_caps = TargetCapabilities::for_harmonyos_desktop(2, 120, true);
         assert!(
             hm_caps

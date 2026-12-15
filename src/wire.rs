@@ -165,6 +165,8 @@ pub enum CursorShapeKind {
     Hidden = 12,
     /// Host OS cursor is already composited into the video stream; controller must hide its local cursor.
     EmbeddedInVideo = 13,
+    /// Arrow + small background spinner (`IDC_APPSTARTING` / CSS `progress`, non-blocking background activity).
+    Progress = 14,
 }
 
 impl CursorShapeKind {
@@ -184,6 +186,7 @@ impl CursorShapeKind {
             11 => Some(Self::Wait),
             12 => Some(Self::Hidden),
             13 => Some(Self::EmbeddedInVideo),
+            14 => Some(Self::Progress),
             _ => None,
         }
     }
@@ -203,6 +206,7 @@ impl CursorShapeKind {
             Self::NotAllowed => "not-allowed",
             Self::Wait => "wait",
             Self::Hidden | Self::EmbeddedInVideo => "none",
+            Self::Progress => "progress",
         }
     }
 }
@@ -304,6 +308,7 @@ pub enum VideoFrameCodec {
     Png = 5,
     ZlibRgb565 = 6,
     ZlibRgb565Delta = 7,
+    H264Yuv444Dual = 8,
 }
 
 impl VideoFrameCodec {
@@ -316,6 +321,7 @@ impl VideoFrameCodec {
             5 => Some(Self::Png),
             6 => Some(Self::ZlibRgb565),
             7 => Some(Self::ZlibRgb565Delta),
+            8 => Some(Self::H264Yuv444Dual),
             _ => None,
         }
     }
@@ -1854,6 +1860,18 @@ mod wire_lock_flag_tests {
         assert_eq!(def.shape.as_css_cursor(), "default");
         let raw = def.encode();
         assert_eq!(CursorShapeSync::decode(&raw).unwrap(), def);
+
+        let prog = CursorShapeSync {
+            shape: CursorShapeKind::Progress,
+            visible: true,
+            hot_x: 4,
+            hot_y: 4,
+        };
+        assert_eq!(prog.shape as u8, 14);
+        assert_eq!(prog.shape.as_css_cursor(), "progress");
+        let prog_raw = prog.encode();
+        assert_eq!(prog_raw[1], 14);
+        assert_eq!(CursorShapeSync::decode(&prog_raw).unwrap(), prog);
     }
 
     #[test]
