@@ -211,6 +211,10 @@ impl CursorShapeKind {
     }
 }
 
+/// High bit of [`CursorShapeSync::hot_x`] indicating the host wants the controller in
+/// smart relative pointer lock mode (e.g., FPS/3D game cursor confinement or hidden motion).
+pub const CURSOR_HOT_X_FLAG_RELATIVE_HINT: u16 = 0x8000;
+
 /// Compact 7-byte downstream cursor shape sync packet (`OP_CURSOR_SHAPE_SYNC = 0x08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorShapeSync {
@@ -232,6 +236,23 @@ impl Default for CursorShapeSync {
 }
 
 impl CursorShapeSync {
+    pub const fn with_relative_mode_hint(mut self, hint: bool) -> Self {
+        if hint {
+            self.hot_x |= CURSOR_HOT_X_FLAG_RELATIVE_HINT;
+        } else {
+            self.hot_x &= !CURSOR_HOT_X_FLAG_RELATIVE_HINT;
+        }
+        self
+    }
+
+    pub const fn relative_mode_hint(&self) -> bool {
+        (self.hot_x & CURSOR_HOT_X_FLAG_RELATIVE_HINT) != 0
+    }
+
+    pub const fn hotspot_x(&self) -> u16 {
+        self.hot_x & !CURSOR_HOT_X_FLAG_RELATIVE_HINT
+    }
+
     pub fn encode(&self) -> [u8; CURSOR_SHAPE_LEN] {
         let mut out = [0u8; CURSOR_SHAPE_LEN];
         out[0] = OP_CURSOR_SHAPE_SYNC;
@@ -1872,6 +1893,43 @@ mod wire_lock_flag_tests {
         let prog_raw = prog.encode();
         assert_eq!(prog_raw[1], 14);
         assert_eq!(CursorShapeSync::decode(&prog_raw).unwrap(), prog);
+    }
+
+    #[test]
+    fn cursor_shape_sync_relative_mode_hint_bit_roundtrips_within_7_bytes() {
+        let base = CursorShapeSync {
+            shape: CursorShapeKind::Crosshair,
+            visible: false,
+            hot_x: 16,
+            hot_y: 12,
+        };
+        assert!(!base.relative_mode_hint());
+        assert_eq!(base.hotspot_x(), 16);
+
+        let hinted = base.with_relative_mode_hint(true);
+        assert!(hinted.relative_mode_hint());
+        assert_eq!(hinted.hotspot_x(), 16);
+        assert_eq!(hinted.shape, CursorShapeKind::Crosshair);
+        assert!(!hinted.visible);
+        assert_eq!(hinted.hot_y, 12);
+
+        let encoded = hinted.encode();
+        assert_eq!(encoded.len(), CURSOR_SHAPE_LEN);
+        assert_eq!(encoded.len(), 7);
+        assert_ne!(encoded[4] & 0x80, 0);
+
+        let decoded = CursorShapeSync::decode(&encoded).unwrap();
+        assert_eq!(decoded, hinted);
+        assert!(decoded.relative_mode_hint());
+        assert_eq!(decoded.shape, CursorShapeKind::Crosshair);
+        assert!(!decoded.visible);
+        assert_eq!(decoded.hotspot_x(), 16);
+        assert_eq!(decoded.hot_y, 12);
+
+        let cleared = decoded.with_relative_mode_hint(false);
+        assert!(!cleared.relative_mode_hint());
+        assert_eq!(cleared.hotspot_x(), 16);
+        assert_eq!(cleared, base);
     }
 
     #[test]

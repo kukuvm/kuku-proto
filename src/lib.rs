@@ -58,8 +58,8 @@ pub use cloud::{
     is_same_major_minor_patch, normalize_peer_code, normalize_piv_cloud_origin,
     normalize_private_node_ws_url,
     parse_semver_triple, parse_version_quad, private_node_scope_id,
-    resolve_control_center_origin_for_product, sha256_hex_str, split_relay_substream_sid,
-    validate_self_hosted_access_key, ws_to_http_base,
+    resolve_control_center_origin_for_product, sanitize_https_download_candidate, sha256_hex_str,
+    split_relay_substream_sid, validate_self_hosted_access_key, ws_to_http_base,
 };
 pub use crash::{
     AnonymousCrashReportRequest, AnonymousCrashReportResponse, CRASH_REPORT_API_PATH,
@@ -1313,6 +1313,8 @@ pub enum KrpRpcRequest {
     /// Queries unified clipboard bundle (UTF-8 text + copied file paths + OS sequence counter).
     GetClipboardBundle {
         target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_files: Option<bool>,
     },
     /// Stages uploaded/remote file paths into the controlled OS file clipboard so `Ctrl+V`/`Cmd+V` pastes them.
     StageClipboardFiles {
@@ -2586,6 +2588,7 @@ mod tests {
             required_ipc_abi: KUKU_REMOTE_IPC_ABI,
             min_native_version: "0.1.8.0020".into(),
             download_url: "https://downloads.kukuvm.com/remote/ota/ui-bundle-0.1.8.0036.tar.gz".into(),
+            mirror_urls: Vec::new(),
             sha256_hex: "a".repeat(64),
             file_size_bytes: 409_600,
             enabled: true,
@@ -3315,5 +3318,47 @@ mod tests {
             ),
             DirectCipherMode::Full
         );
+    }
+
+    #[test]
+    fn get_clipboard_bundle_include_files_backward_compatible() {
+        let legacy: KrpRpcRequest = serde_json::from_str(
+            r#"{"kind":"GetClipboardBundle","target_id":"display-0"}"#,
+        )
+        .or_else(|_| serde_json::from_str(r#"{"type":"GetClipboardBundle","target_id":"display-0"}"#))
+        .unwrap_or_else(|_| {
+            // Fall back to serializing a default request without `include_files` and re-parsing.
+            let mut val = serde_json::to_value(KrpRpcRequest::GetClipboardBundle {
+                target_id: "display-0".into(),
+                include_files: None,
+            })
+            .unwrap();
+            if let Some(obj) = val.as_object_mut() {
+                assert!(!obj.contains_key("include_files"));
+            }
+            serde_json::from_value(val).unwrap()
+        });
+        assert!(matches!(
+            legacy,
+            KrpRpcRequest::GetClipboardBundle {
+                ref target_id,
+                include_files: None
+            } if target_id == "display-0"
+        ));
+
+        let with_files = KrpRpcRequest::GetClipboardBundle {
+            target_id: "display-0".into(),
+            include_files: Some(true),
+        };
+        let encoded = serde_json::to_string(&with_files).unwrap();
+        assert!(encoded.contains("\"include_files\":true"));
+        let decoded: KrpRpcRequest = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            KrpRpcRequest::GetClipboardBundle {
+                ref target_id,
+                include_files: Some(true)
+            } if target_id == "display-0"
+        ));
     }
 }

@@ -137,6 +137,8 @@ pub struct SignedClientOtaArtifact {
     #[serde(default)]
     pub min_native_version: String,
     pub download_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mirror_urls: Vec<String>,
     pub sha256_hex: String,
     pub file_size_bytes: u64,
     #[serde(default = "default_ota_enabled")]
@@ -237,6 +239,119 @@ impl SignedClientOtaArtifact {
         let min_nat = self.min_native_version.trim();
         min_nat.is_empty() || !is_newer_semver(min_nat, native_version)
     }
+
+    /// Returns deduplicated, SSRF-validated download candidates ordered by priority (`mirror_urls`
+    /// followed by the signed primary `download_url`).
+    pub fn effective_download_candidates(&self, allow_loopback: bool) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in self
+            .mirror_urls
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(self.download_url.as_str()))
+        {
+            if let Some(clean) = sanitize_https_download_candidate(raw, allow_loopback)
+                && !out.iter().any(|existing| existing == &clean)
+            {
+                out.push(clean);
+            }
+        }
+        out
+    }
+}
+
+/// Validates an OTA or installer mirror URL before a client attempts to fetch from it.
+/// Rejects control characters, whitespace, embedded userinfo (`user@host`), non-HTTPS schemes
+/// (except `http://127.0.0.1` / `http://localhost` when `allow_loopback` is true), and private /
+/// loopback / link-local hosts.
+pub fn sanitize_https_download_candidate(raw: &str, allow_loopback: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let (scheme_is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, r)
+    } else if allow_loopback && let Some(r) = trimmed.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return None;
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+
+    let host_raw = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let after = &authority[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        &authority[1..end]
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    let host = host_raw.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+
+    let is_loopback_host = host == "localhost"
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !scheme_is_https {
+        return if allow_loopback && is_loopback_host {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        };
+    }
+
+    if !allow_loopback && is_loopback_host {
+        return None;
+    }
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        return if allow_loopback && is_loopback_host {
+            Some(trimmed.to_owned())
+        } else {
+            None
+        };
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        let oct = v4.octets();
+        let is_cgnat = oct[0] == 100 && (64..=127).contains(&oct[1]);
+        if v4.is_private()
+            || v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_multicast()
+            || is_cgnat
+        {
+            return if allow_loopback && v4.is_loopback() {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            };
+        }
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        let seg0 = v6.segments()[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+        if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local {
+            return if allow_loopback && v6.is_loopback() {
+                Some(trimmed.to_owned())
+            } else {
+                None
+            };
+        }
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Public response returned by `GET /v1/releases/ota-manifest` telling the client the fastest safe
@@ -259,6 +374,8 @@ pub struct ClientOtaManifestResponse {
     pub latest_full_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_full_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub latest_full_mirrors: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_full_sha256: Option<String>,
     #[serde(default)]
@@ -2660,5 +2777,58 @@ mod self_hosted_relay_schema_tests {
 
         let mode: DeviceTrustMode = serde_json::from_str("\"piv_portable\"").unwrap();
         assert_eq!(mode, DeviceTrustMode::PivPortable);
+    }
+
+    #[test]
+    fn ota_mirror_urls_preserve_ed25519_sig_and_enforce_ssrf_hygiene() {
+        let secret = [0x33u8; 32];
+        let secret_hex = hex_encode(&secret);
+        let pubkey_hex = hex_encode(&SigningKey::from_bytes(&secret).verifying_key().to_bytes());
+
+        let mut art = SignedClientOtaArtifact {
+            id: "ota-ui-test".into(),
+            product: "kuku-remote".into(),
+            kind: OtaArtifactKind::UiBundle,
+            platform: "any".into(),
+            channel: "stable".into(),
+            version: "0.1.9.008".into(),
+            baseline_semver: "0.1.9".into(),
+            required_ipc_abi: 3,
+            min_native_version: String::new(),
+            download_url: "https://downloads.kukuvm.com/remote/ota/ui-bundle-0.1.9.008.tar.gz".into(),
+            mirror_urls: Vec::new(),
+            sha256_hex: "c".repeat(64),
+            file_size_bytes: 512_000,
+            enabled: true,
+            allow_rollback: true,
+            issued_at_ms: 10_000,
+            expires_at_ms: 90_000,
+            signature_hex: String::new(),
+        };
+        art.sign_with_secret_hex(&secret_hex).unwrap();
+
+        // Injecting mirror_urls dynamically on server MUST keep canonical_payload signature valid!
+        art.mirror_urls = vec![
+            "https://github.com/kukuvm/kuku-remote/releases/download/v0.1.9.008/ui-bundle-0.1.9.008.tar.gz".into(),
+            "https://r2-dl.kukuvm.com/remote/ota/ui-bundle-0.1.9.008.tar.gz".into(),
+            "http://insecure.example.com/ui.tar.gz".into(),
+            "https://192.168.1.10/ui.tar.gz".into(),
+            "https://127.0.0.1/ui.tar.gz".into(),
+            "https://user@evil.example.com/ui.tar.gz".into(),
+            "https://downloads.kukuvm.com/remote/ota/ui-bundle-0.1.9.008.tar.gz".into(),
+        ];
+        assert!(art.verify_with_authority_pubkey(&pubkey_hex, 20_000, false).is_ok());
+
+        let candidates = art.effective_download_candidates(false);
+        assert_eq!(
+            candidates,
+            vec![
+                "https://github.com/kukuvm/kuku-remote/releases/download/v0.1.9.008/ui-bundle-0.1.9.008.tar.gz".to_owned(),
+                "https://r2-dl.kukuvm.com/remote/ota/ui-bundle-0.1.9.008.tar.gz".to_owned(),
+                "https://downloads.kukuvm.com/remote/ota/ui-bundle-0.1.9.008.tar.gz".to_owned(),
+            ]
+        );
+        assert!(sanitize_https_download_candidate("http://127.0.0.1:8080/a.gz", false).is_none());
+        assert!(sanitize_https_download_candidate("http://127.0.0.1:8080/a.gz", true).is_some());
     }
 }
