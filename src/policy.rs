@@ -29,11 +29,13 @@ pub const KUKU_REMOTE_IPC_ABI: u32 = 13;
 struct RuntimeVersionRegistry {
     native_build_version: Option<String>,
     ota_ui_version: Option<String>,
+    native_release_key: Option<String>,
 }
 
 static RUNTIME_VERSIONS: RwLock<RuntimeVersionRegistry> = RwLock::new(RuntimeVersionRegistry {
     native_build_version: None,
     ota_ui_version: None,
+    native_release_key: None,
 });
 
 /// Registers the leaf binary's exact 4-segment build version (`X.Y.Z.BBBB`, injected by the leaf
@@ -46,6 +48,26 @@ pub fn register_native_build_version(version: &str) {
     if let Ok(mut guard) = RUNTIME_VERSIONS.write() {
         guard.native_build_version = Some(clean.to_owned());
     }
+}
+
+/// Registers an optional leaf-binary derived release key (`K_chan`) at startup without invalidating
+/// shared library crate caches across 4th-segment `BBB` build bumps (`docs/16` §3 & `docs/25` §3.2).
+pub fn register_native_release_key(key: &str) {
+    let clean = key.trim();
+    if clean.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = RUNTIME_VERSIONS.write() {
+        guard.native_release_key = Some(clean.to_owned());
+    }
+}
+
+/// Returns the registered leaf-binary derived release key, if configured at build time.
+pub fn native_release_key() -> Option<String> {
+    RUNTIME_VERSIONS
+        .read()
+        .ok()
+        .and_then(|g| g.native_release_key.clone())
 }
 
 /// Returns the compiled native binary's 4-segment version (`X.Y.Z.BBBB`), falling back to
@@ -112,6 +134,65 @@ fn default_max_port_mapping_streams() -> u32 {
     128
 }
 
+fn default_max_port_mapping_scope() -> String {
+    "routable".to_owned()
+}
+
+/// Ordered privilege rank for TCP port-mapping target scopes (`docs/20` & `docs/25` §3.3.3):
+/// `"disabled" (0) < "loopback_only" (1) < "lan_private_only" (2) < "routable" (3)`.
+pub fn port_mapping_scope_rank(scope: &str) -> u8 {
+    match scope.trim() {
+        "routable" => 3,
+        "lan_private_only" => 2,
+        "loopback_only" => 1,
+        _ => 0,
+    }
+}
+
+/// Clamps a host's local `port_mapping_scope` against a session/policy ceiling (`max_port_mapping_scope`).
+pub fn clamp_port_mapping_scope(host_scope: &str, max_policy_scope: &str) -> &'static str {
+    let eff_rank = port_mapping_scope_rank(host_scope).min(port_mapping_scope_rank(max_policy_scope));
+    match eff_rank {
+        3 => "routable",
+        2 => "lan_private_only",
+        1 => "loopback_only",
+        _ => "disabled",
+    }
+}
+
+/// Returns `true` if `v4` is a loopback (`127.0.0.0/8`), RFC 1918 private (`10/8`, `172.16/12`,
+/// `192.168/16`), or RFC 6598 CGNAT / overlay mesh (`100.64.0.0/10`, explicitly excluding Alibaba
+/// Cloud metadata `100.100.100.200`) IPv4 address permitted under `lan_private_only`.
+pub fn is_lan_private_or_loopback_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    if v4 == std::net::Ipv4Addr::new(100, 100, 100, 200) {
+        return false;
+    }
+    let oct = v4.octets();
+    let is_cgnat_mesh = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+    v4.is_loopback() || v4.is_private() || is_cgnat_mesh
+}
+
+/// Returns `true` if `ip` is a loopback, private LAN, CGNAT overlay (`100.64/10` minus
+/// `100.100.100.200`), or IPv6 Unique Local Address (`fc00::/7` minus AWS IMDS `fd00:ec2::254`)
+/// permitted under `lan_private_only`.
+pub fn is_lan_private_or_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_lan_private_or_loopback_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_lan_private_or_loopback_ipv4(mapped);
+            }
+            let aws_imds_v6 = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            if v6 == aws_imds_v6 {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            v6.is_loopback() || is_ula
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntitlementPolicy {
     pub plan_id: String,
@@ -135,6 +216,10 @@ pub struct EntitlementPolicy {
     pub max_port_mapping_rules: u32,
     #[serde(default = "default_max_port_mapping_streams")]
     pub max_port_mapping_streams_per_host: u32,
+    /// Server-enforced ceiling on TCP port-mapping target scope (`"disabled"` | `"loopback_only"` |
+    /// `"lan_private_only"` | `"routable"`). Defaults to `"routable"` when omitted.
+    #[serde(default = "default_max_port_mapping_scope")]
+    pub max_port_mapping_scope: String,
 }
 
 impl Default for EntitlementPolicy {
@@ -164,6 +249,7 @@ impl EntitlementPolicy {
             allow_port_mapping: true,
             max_port_mapping_rules: 32,
             max_port_mapping_streams_per_host: 128,
+            max_port_mapping_scope: "routable".to_owned(),
         }
     }
 
@@ -186,6 +272,7 @@ impl EntitlementPolicy {
             allow_port_mapping: true,
             max_port_mapping_rules: 2,
             max_port_mapping_streams_per_host: 16,
+            max_port_mapping_scope: "routable".to_owned(),
         }
     }
 
@@ -262,19 +349,19 @@ fn default_relay_fps() -> u32 {
     60
 }
 fn default_lan_bitrate_kbps() -> u32 {
-    20_000
+    50_000
 }
 fn default_wan_bitrate_kbps() -> u32 {
-    12_000
+    24_000
 }
 fn default_relay_bitrate_kbps() -> u32 {
-    6_000
+    10_000
 }
 fn default_wan_height_px() -> u32 {
     0
 }
 fn default_relay_height_px() -> u32 {
-    1080
+    1440
 }
 fn default_multi_viewer_fps() -> u32 {
     60
@@ -448,18 +535,28 @@ impl DynamicNetworkProfile {
         out.lan_default_fps = out.lan_default_fps.clamp(15, 144);
         out.wan_p2p_default_fps = out.wan_p2p_default_fps.clamp(15, 144);
         out.relay_default_fps = out.relay_default_fps.clamp(15, 144);
-        out.lan_auto_bitrate_kbps = out.lan_auto_bitrate_kbps.clamp(1_500, 60_000);
-        out.wan_p2p_auto_bitrate_kbps = out.wan_p2p_auto_bitrate_kbps.clamp(1_000, 50_000);
-        out.relay_auto_bitrate_kbps = out.relay_auto_bitrate_kbps.clamp(800, 50_000);
-        // Migrate legacy uncustomized default (`rev<=1, updated_at_ms==0, balanced_default`) where
-        // WAN P2P direct inherited the 1080p relay cap, while strictly honoring any operator-saved cap.
-        if out.updated_at_ms == 0
-            && out.revision <= 1
-            && out.profile_label == "balanced_default"
-            && out.wan_max_height_px == 1080
-        {
-            out.wan_max_height_px = 0;
+        // Migrate legacy uncustomized default (`rev<=1, updated_at_ms==0, balanced_default`) to
+        // QoS v3 high-clarity baselines while strictly honoring any operator-saved profile.
+        if out.updated_at_ms == 0 && out.revision <= 1 && out.profile_label == "balanced_default" {
+            if out.wan_max_height_px == 1080 {
+                out.wan_max_height_px = 0;
+            }
+            if out.relay_max_height_px == 1080 {
+                out.relay_max_height_px = default_relay_height_px();
+            }
+            if out.lan_auto_bitrate_kbps == 20_000 {
+                out.lan_auto_bitrate_kbps = default_lan_bitrate_kbps();
+            }
+            if out.wan_p2p_auto_bitrate_kbps == 12_000 {
+                out.wan_p2p_auto_bitrate_kbps = default_wan_bitrate_kbps();
+            }
+            if out.relay_auto_bitrate_kbps == 6_000 {
+                out.relay_auto_bitrate_kbps = default_relay_bitrate_kbps();
+            }
         }
+        out.lan_auto_bitrate_kbps = out.lan_auto_bitrate_kbps.clamp(1_500, 100_000);
+        out.wan_p2p_auto_bitrate_kbps = out.wan_p2p_auto_bitrate_kbps.clamp(1_000, 80_000);
+        out.relay_auto_bitrate_kbps = out.relay_auto_bitrate_kbps.clamp(800, 50_000);
         out.wan_max_height_px = if out.wan_max_height_px == 0 {
             0
         } else {
@@ -503,5 +600,45 @@ impl DynamicNetworkProfile {
         out.preferred_cloud_base_url = None;
         out.fallback_cloud_base_urls.clear();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::IpAddr;
+
+    #[test]
+    fn port_mapping_scope_clamp_and_lan_private_ip_boundaries() {
+        assert_eq!(clamp_port_mapping_scope("routable", "lan_private_only"), "lan_private_only");
+        assert_eq!(clamp_port_mapping_scope("loopback_only", "lan_private_only"), "loopback_only");
+        assert_eq!(clamp_port_mapping_scope("lan_private_only", "disabled"), "disabled");
+        assert_eq!(clamp_port_mapping_scope("routable", "routable"), "routable");
+
+        for allowed in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.12",
+            "172.16.5.4",
+            "192.168.1.100",
+            "100.64.0.1",
+            "100.127.255.254",
+            "fd12:3456:789a::1",
+        ] {
+            let ip: IpAddr = allowed.parse().unwrap();
+            assert!(is_lan_private_or_loopback_ip(ip), "{allowed} should be allowed");
+        }
+
+        for blocked in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.100.100.200",
+            "169.254.169.254",
+            "fd00:ec2::254",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_lan_private_or_loopback_ip(ip), "{blocked} must be blocked");
+        }
     }
 }

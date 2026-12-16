@@ -12,6 +12,7 @@ pub mod diag;
 pub mod ext;
 pub mod key_chord;
 pub mod policy;
+pub mod session_pop;
 pub mod url;
 pub mod wire;
 
@@ -90,8 +91,22 @@ pub use key_chord::{
 };
 pub use policy::{
     DynamicNetworkProfile, EntitlementPolicy, KUKU_APP_BASE_SEMVER, KUKU_APP_DISPLAY_VERSION,
-    KUKU_REMOTE_IPC_ABI, active_ota_ui_version, app_display_version, native_build_version,
-    register_native_build_version, set_active_ota_ui_version,
+    KUKU_REMOTE_IPC_ABI, active_ota_ui_version, app_display_version, clamp_port_mapping_scope,
+    is_lan_private_or_loopback_ip, is_lan_private_or_loopback_ipv4, native_build_version,
+    native_release_key, port_mapping_scope_rank, register_native_build_version,
+    register_native_release_key, set_active_ota_ui_version,
+};
+pub use session_pop::{
+    DEFAULT_DPOP_MAX_SKEW_MS, EXT_KEY_SESSION_BIND, EXT_KEY_SESSION_DPOP, HEADER_SESSION_BIND,
+    HEADER_SESSION_DPOP, MAX_DPOP_TOKEN_BYTES, MAX_SESSION_BIND_BYTES, ParsedSessionDpop,
+    QUERY_KEY_SESSION_DPOP, ServerClockOffset, SessionKeyAlg, SessionKeyBindEnvelope,
+    SessionKeyChallengeResponse, base64url_decode_nopad, base64url_encode_nopad,
+    calibrate_server_clock_from_epoch_ms, calibrate_server_clock_from_http_date,
+    canonical_dpop_signing_input, canonical_session_bind_challenge_input,
+    compute_access_token_hash16, compute_release_build_tag_hex, compute_session_jkt,
+    current_server_clock_offset_ms, estimated_server_now_ms, format_presigned_dpop,
+    is_server_clock_calibrated, parse_dpop_token, parse_http_date_epoch_ms, sign_ed25519_dpop,
+    verify_ed25519_dpop,
 };
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
@@ -1014,6 +1029,8 @@ pub struct LanDiscoveryBeacon {
     pub running_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id_hint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_addrs: Vec<String>,
 }
 
 /// Dynamic stream quality preset adjusted live over `ch-rpc` without tearing down the session.
@@ -1362,6 +1379,11 @@ pub enum KrpRpcRequest {
         /// Optional lossless-chroma dual-H.264 YUV 4:4:4 toggle (`true` = Main 4:2:0 + Aux chroma).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         yuv444: Option<bool>,
+        /// Optional Data Saver toggle (`Some(true)` = conserve metered cellular/hotspot traffic via
+        /// <= 30 FPS, <= 1080p/720p, bounded bitrate, and fast 0-KB/s idle; `None`/`Some(false)` =
+        /// full clarity & FPS frontier).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_saver: Option<bool>,
     },
     /// Dispatches an OS-level shortcut combo (e.g. `alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`).
     SendKeyCombo {
@@ -1816,6 +1838,9 @@ pub enum KrpRpcMessage {
         /// legacy peers; `Full` / `Weak` / `None` on verified physical Direct LAN/P2P sockets).
         #[serde(default)]
         selected_direct_cipher: DirectCipherMode,
+        /// Candidate LAN and overlay `ip:port` endpoints advertised by this host for multi-endpoint bookmark learning.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        candidate_addrs: Vec<String>,
     },
     /// Emitted when `Hello.interactive_auth == true` and the host requires non-same-account verification:
     /// allows simultaneous manual `[同意]` on the host's top-right guard indicator AND PIN/password entry on the controller.
@@ -2628,20 +2653,29 @@ mod tests {
 
         let def_prof = DynamicNetworkProfile::default();
         assert_eq!(def_prof.wan_max_height_px, 0);
-        assert_eq!(def_prof.relay_max_height_px, 1080);
+        assert_eq!(def_prof.relay_max_height_px, 1440);
+        assert_eq!(def_prof.lan_auto_bitrate_kbps, 50_000);
+        assert_eq!(def_prof.wan_p2p_auto_bitrate_kbps, 24_000);
+        assert_eq!(def_prof.relay_auto_bitrate_kbps, 10_000);
 
-        // Legacy uncustomized rev=1 default migrates WAN P2P cap from 1080 -> 0 (native)
+        // Legacy uncustomized rev=1 default migrates caps & bitrates to QoS v3 baselines
         let legacy_default = DynamicNetworkProfile {
             revision: 1,
             updated_at_ms: 0,
             profile_label: "balanced_default".into(),
+            lan_auto_bitrate_kbps: 20_000,
+            wan_p2p_auto_bitrate_kbps: 12_000,
+            relay_auto_bitrate_kbps: 6_000,
             wan_max_height_px: 1080,
             relay_max_height_px: 1080,
             ..Default::default()
         }
         .sanitized();
         assert_eq!(legacy_default.wan_max_height_px, 0);
-        assert_eq!(legacy_default.relay_max_height_px, 1080);
+        assert_eq!(legacy_default.relay_max_height_px, 1440);
+        assert_eq!(legacy_default.lan_auto_bitrate_kbps, 50_000);
+        assert_eq!(legacy_default.wan_p2p_auto_bitrate_kbps, 24_000);
+        assert_eq!(legacy_default.relay_auto_bitrate_kbps, 10_000);
 
         // Operator-saved WAN P2P cap (`updated_at_ms > 0`) MUST be preserved
         let operator_cap = DynamicNetworkProfile {
@@ -2793,7 +2827,12 @@ mod tests {
         }))
         .unwrap();
         match legacy_sq {
-            KrpRpcRequest::SetStreamQuality { yuv444, .. } => assert_eq!(yuv444, None),
+            KrpRpcRequest::SetStreamQuality {
+                yuv444, data_saver, ..
+            } => {
+                assert_eq!(yuv444, None);
+                assert_eq!(data_saver, None);
+            }
             other => panic!("expected SetStreamQuality, got {other:?}"),
         }
         let yuv_sq = KrpRpcRequest::SetStreamQuality {
@@ -2804,11 +2843,18 @@ mod tests {
             bitrate_kbps: None,
             dynamic_fps: None,
             yuv444: Some(true),
+            data_saver: Some(true),
         };
         let yuv_sq_json = serde_json::to_string(&yuv_sq).unwrap();
         assert!(yuv_sq_json.contains("\"yuv444\":true"));
+        assert!(yuv_sq_json.contains("\"data_saver\":true"));
         match serde_json::from_str::<KrpRpcRequest>(&yuv_sq_json).unwrap() {
-            KrpRpcRequest::SetStreamQuality { yuv444, .. } => assert_eq!(yuv444, Some(true)),
+            KrpRpcRequest::SetStreamQuality {
+                yuv444, data_saver, ..
+            } => {
+                assert_eq!(yuv444, Some(true));
+                assert_eq!(data_saver, Some(true));
+            }
             other => panic!("expected SetStreamQuality, got {other:?}"),
         }
         let hm_caps = TargetCapabilities::for_harmonyos_desktop(2, 120, true);
