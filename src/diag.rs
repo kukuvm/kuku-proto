@@ -202,7 +202,9 @@ pub fn scrub_diagnostic_local_text(raw: &str) -> String {
     // 1. Scrub OS user home paths
     for prefix in ["/Users/", "/home/", "C:\\Users\\", "c:\\Users\\", "C:/Users/", "c:/Users/"] {
         let sep = if prefix.contains('\\') { '\\' } else { '/' };
-        while let Some(idx) = out.find(prefix) {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let idx = search_from + rel;
             let start_user = idx + prefix.len();
             let rest = &out[start_user..];
             let end_rel = rest
@@ -210,11 +212,17 @@ pub fn scrub_diagnostic_local_text(raw: &str) -> String {
                     c == sep || c == '/' || c == '\\' || c.is_whitespace() || matches!(c, '"' | '\'' | ':' | ',')
                 })
                 .unwrap_or(rest.len());
-            if end_rel == 0 || rest.starts_with("<USER>") {
-                break;
+            if end_rel == 0 {
+                search_from = start_user;
+                continue;
+            }
+            if rest.starts_with("<USER>") {
+                search_from = start_user + "<USER>".len();
+                continue;
             }
             let replacement = format!("{prefix}<USER>");
             out.replace_range(idx..start_user + end_rel, &replacement);
+            search_from = start_user + "<USER>".len();
         }
     }
 
@@ -409,10 +417,9 @@ fn mask_ipv6_subnet_preserving(word: &str) -> String {
             return;
         }
         if !is_bracketed
-            && core.ends_with(':')
             && !core.ends_with("::")
-            && let Some(masked) =
-                mask_parsed_ipv6_subnet_preserving(&core[..core.len() - 1], true)
+            && let Some(stripped) = core.strip_suffix(':')
+            && let Some(masked) = mask_parsed_ipv6_subnet_preserving(stripped, true)
         {
             out.push_str(&masked);
             out.push(':');
@@ -481,22 +488,29 @@ fn mask_ipv4_subnet_preserving(word: &str) -> String {
                 || !bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'.';
             let boundary_after =
                 j == bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'.');
-            let prefix = &word[..start];
-            let is_version_kv = ["app_version=", "host_version=", "version=", "ver="]
+            if valid && octets.len() == 4 && boundary_before && boundary_after {
+                let prefix_bytes = &bytes[..start];
+                let is_version_kv = [
+                    b"app_version=".as_slice(),
+                    b"host_version=".as_slice(),
+                    b"version=".as_slice(),
+                    b"ver=".as_slice(),
+                ]
                 .iter()
                 .any(|p| {
-                    prefix.len() >= p.len()
-                        && prefix[prefix.len() - p.len()..].eq_ignore_ascii_case(p)
+                    prefix_bytes.len() >= p.len()
+                        && prefix_bytes[prefix_bytes.len() - p.len()..].eq_ignore_ascii_case(p)
                 });
-            if valid && octets.len() == 4 && boundary_before && boundary_after && !is_version_kv {
-                let full = &word[start..j];
-                if full == "127.0.0.1" || full == "0.0.0.0" {
-                    res.push_str(full);
-                } else {
-                    let _ = write!(res, "{}.{}.*.*", octets[0], octets[1]);
+                if !is_version_kv {
+                    let full = &word[start..j];
+                    if full == "127.0.0.1" || full == "0.0.0.0" {
+                        res.push_str(full);
+                    } else {
+                        let _ = write!(res, "{}.{}.*.*", octets[0], octets[1]);
+                    }
+                    i = j;
+                    continue;
                 }
-                i = j;
-                continue;
             }
         }
         let ch = word[i..].chars().next().unwrap();
@@ -1131,5 +1145,29 @@ mod tests {
         assert!(out.contains("lo=127.0.0.1:17581"), "got: {out}");
         assert!(!out.contains("192.168.1.10"), "got: {out}");
         assert!(!out.contains("27.37.1.2"), "got: {out}");
+    }
+
+    #[test]
+    fn scrub_upload_handles_multibyte_utf8_with_digits_and_multiple_home_paths() {
+        let perm_msg = "开启本机被控前请先完成授权：屏幕采集权限（X11 libX11 或 Wayland grim）、键鼠控制权限（执行 sudo usermod -aG input $USER 重新登录授权 /dev/uinput，或安装 libxtst6 / ydotool）";
+        let perm_out = scrub_diagnostic_upload_text(perm_msg);
+        assert_eq!(perm_out, perm_msg);
+
+        let zh_ip = scrub_diagnostic_upload_text("连接地址192.168.1.7:17582失败");
+        assert_eq!(zh_ip, "连接地址192.168.*.*:17582失败");
+
+        let zh_ver = scrub_diagnostic_upload_text("版本version=0.1.9.011");
+        assert_eq!(zh_ver, "版本version=0.1.9.011");
+
+        let zh_ver_4seg = scrub_diagnostic_upload_text("版本version=1.2.3.4");
+        assert_eq!(zh_ver_4seg, "版本version=1.2.3.4");
+
+        let multi_home = scrub_diagnostic_upload_text(
+            "copy /Users/alice/a to /Users/bob/b and /home/charlie/c or /home/<USER>/d /home/dave/e",
+        );
+        assert_eq!(
+            multi_home,
+            "copy /Users/<USER>/a to /Users/<USER>/b and /home/<USER>/c or /home/<USER>/d /home/<USER>/e"
+        );
     }
 }

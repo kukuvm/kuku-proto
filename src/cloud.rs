@@ -951,12 +951,13 @@ pub fn private_node_scope_id(access_key: Option<&str>) -> String {
     format!("private:{}", &mac[..32])
 }
 
-/// Normalizes user-entered Private Cloud server strings (`ip:port`, `host`, `http(s)://...`, `ws(s)://...`)
-/// into a canonical WebSocket base URL (`ws://...` or `wss://...`).
+/// Normalizes user-entered self-hosted relay URLs (`ip:port`, `host`, `http(s)://...`, `ws(s)://...`)
+/// into a canonical WebSocket base URL (`ws://...` or `wss://...`) while blocking official
+/// `kukuvm.com` domains and cloud IMDS / link-local metadata endpoints.
 pub fn normalize_private_node_ws_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("private cloud node address cannot be empty".into());
+        return Err("自建中继节点地址不能为空".into());
     }
     let with_scheme = if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
@@ -965,7 +966,7 @@ pub fn normalize_private_node_ws_url(raw: &str) -> Result<String, String> {
     } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
         trimmed.to_owned()
     } else if trimmed.contains("://") {
-        return Err("unsupported node URL scheme (use ws://, wss://, http://, https://, or host:port)".into());
+        return Err("不支持的节点协议（请使用 ws://、wss://、http://、https:// 或 host:port）".into());
     } else {
         // Check if bare authority specifies an explicit port (supporting `[::1]:port` and `host:port`).
         let host_part = trimmed.split('/').next().unwrap_or(trimmed);
@@ -980,7 +981,54 @@ pub fn normalize_private_node_ws_url(raw: &str) -> Result<String, String> {
             format!("ws://{trimmed}:{RELAY_DEFAULT_NODE_PORT}")
         }
     };
-    Ok(with_scheme.trim_end_matches('/').to_owned())
+    let canonical = with_scheme.trim_end_matches('/').to_owned();
+    let without_scheme = canonical
+        .strip_prefix("wss://")
+        .or_else(|| canonical.strip_prefix("ws://"))
+        .unwrap_or(&canonical);
+    let authority = without_scheme.split(['/', '?']).next().unwrap_or("");
+    let host_only = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(after_bracket) = host_only.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        host_only.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+    if host.is_empty() {
+        return Err("自建中继节点主机名不能为空".into());
+    }
+    if host == "kukuvm.com" || host.ends_with(".kukuvm.com") {
+        return Err("不能将官方 kukuvm.com 域名添加为自建中继节点".into());
+    }
+    let is_blocked_ipv4 = |v4: std::net::Ipv4Addr| -> bool {
+        let oct = v4.octets();
+        v4.is_link_local() || oct == [100, 100, 100, 200]
+    };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => is_blocked_ipv4(v4),
+            std::net::IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    is_blocked_ipv4(mapped)
+                } else {
+                    let segs = v6.segments();
+                    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                    let is_aws_ec2_imds =
+                        segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+                    is_link_local || is_aws_ec2_imds
+                }
+            }
+        };
+        if blocked {
+            return Err("自建中继节点不能指向云厂商元数据或链路本地保留地址".into());
+        }
+    }
+    Ok(canonical)
 }
 
 /// Converts a `ws://` or `wss://` relay base URL into its `http://` / `https://` sibling base URL.
@@ -2449,6 +2497,8 @@ pub enum SignalEnvelope {
         lan_addrs: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         wan_addrs: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reauth_dpop: Option<String>,
     },
     /// Application-layer `Message::Text` keepalive ACK from `KuKu Cloud` so CDN edge proxies
     /// (e.g. Cloudflare, which terminates RFC 6455 `Ping`/`Pong` hop-by-hop) deliver real bytes
@@ -2456,6 +2506,8 @@ pub enum SignalEnvelope {
     HeartbeatAck {
         #[serde(default)]
         server_time_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reauth_nonce: Option<String>,
     },
     DirectorySnapshot {
         #[serde(default, deserialize_with = "deserialize_lossy_vec")]
@@ -2830,5 +2882,41 @@ mod self_hosted_relay_schema_tests {
         );
         assert!(sanitize_https_download_candidate("http://127.0.0.1:8080/a.gz", false).is_none());
         assert!(sanitize_https_download_candidate("http://127.0.0.1:8080/a.gz", true).is_some());
+    }
+
+    #[test]
+    fn normalize_private_node_ws_url_blocks_imds_and_official_domains() {
+        assert_eq!(
+            normalize_private_node_ws_url("127.0.0.1:17690").unwrap(),
+            "ws://127.0.0.1:17690"
+        );
+        assert_eq!(
+            normalize_private_node_ws_url("192.168.1.10:17690").unwrap(),
+            "ws://192.168.1.10:17690"
+        );
+        assert_eq!(
+            normalize_private_node_ws_url("https://relay.example.com").unwrap(),
+            "wss://relay.example.com"
+        );
+        assert_eq!(
+            normalize_private_node_ws_url("[::1]:17690").unwrap(),
+            "ws://[::1]:17690"
+        );
+
+        for blocked in [
+            "169.254.169.254",
+            "http://169.254.169.254:80",
+            "100.100.100.200",
+            "ws://[fd00:ec2::254]:17690",
+            "ws://[fe80::1]:17690",
+            "wss://relay.kukuvm.com",
+            "https://api.kukuvm.com:17680",
+            "kukuvm.com",
+        ] {
+            assert!(
+                normalize_private_node_ws_url(blocked).is_err(),
+                "expected {blocked} to be rejected"
+            );
+        }
     }
 }

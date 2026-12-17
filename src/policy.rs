@@ -23,7 +23,10 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// Monotonically incremented ONLY when Tauri `@tauri-apps/api` `invoke(...)` command names or
 /// payload schemas break backward compatibility. Used by `UI OTA` to prevent an older native shell
 /// from loading a hot UI bundle that calls not-yet-compiled Rust commands.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 13;
+///
+/// ABI 14: includes `begin_mobile_host_antifraud_challenge` and `cancel_mobile_host_antifraud_challenge`
+/// introduced in `0.1.9.011`.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 14;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {

@@ -256,35 +256,48 @@ pub fn scrub_crash_text(raw: &str) -> String {
     // 1. Scrub OS user home paths (`/Users/<user>`, `/home/<user>`, `C:\Users\<user>`, `C:/Users/<user>`)
     for prefix in ["/Users/", "/home/", "C:\\Users\\", "c:\\Users\\", "C:/Users/", "c:/Users/"] {
         let sep = if prefix.contains('\\') { '\\' } else { '/' };
-        while let Some(idx) = out.find(prefix) {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(prefix) {
+            let idx = search_from + rel;
             let start_user = idx + prefix.len();
             let rest = &out[start_user..];
             let end_rel = rest
                 .find(|c: char| c == sep || c == '/' || c == '\\' || c.is_whitespace() || c == '"' || c == '\'' || c == ':')
                 .unwrap_or(rest.len());
-            if end_rel == 0 || rest.starts_with("<USER>") {
-                break;
+            if end_rel == 0 {
+                search_from = start_user;
+                continue;
+            }
+            if rest.starts_with("<USER>") {
+                search_from = start_user + "<USER>".len();
+                continue;
             }
             let replacement = format!("{prefix}<USER>");
             out.replace_range(idx..start_user + end_rel, &replacement);
+            search_from = start_user + "<USER>".len();
         }
     }
 
     // 2. Scrub Bearer tokens (`Bearer <tok>`)
     for marker in ["Bearer ", "bearer "] {
-        while let Some(idx) = out.find(marker) {
+        let mut search_from = 0usize;
+        while let Some(rel) = out[search_from..].find(marker) {
+            let idx = search_from + rel;
             let tok_start = idx + marker.len();
             let rest = &out[tok_start..];
             if rest.starts_with("<REDACTED>") {
-                break;
+                search_from = tok_start + "<REDACTED>".len();
+                continue;
             }
             let tok_len = rest
                 .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
                 .unwrap_or(rest.len());
             if tok_len == 0 {
-                break;
+                search_from = tok_start;
+                continue;
             }
             out.replace_range(tok_start..tok_start + tok_len, "<REDACTED>");
+            search_from = tok_start + "<REDACTED>".len();
         }
     }
 
@@ -1434,5 +1447,15 @@ mod tests {
         assert_eq!(req.app_version, "0.1.9.100-rc.1+build");
         assert!(req.error_summary.contains("0.1.9.001"));
         assert!(!req.error_summary.contains("27.37.1.2"));
+    }
+
+    #[test]
+    fn scrubs_multiple_home_paths_and_bearer_tokens_on_same_line() {
+        let dirty = "cp /Users/alice/a /Users/bob/b && mv /home/carol/c /home/<USER>/d /home/dave/e auth=Bearer tok1 bearer tok2";
+        let clean = scrub_crash_text(dirty);
+        assert_eq!(
+            clean,
+            "cp /Users/<USER>/a /Users/<USER>/b && mv /home/<USER>/c /home/<USER>/d /home/<USER>/e auth=Bearer <REDACTED> bearer <REDACTED>"
+        );
     }
 }
