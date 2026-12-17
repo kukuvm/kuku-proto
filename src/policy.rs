@@ -26,7 +26,10 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 ///
 /// ABI 14: includes `begin_mobile_host_antifraud_challenge` and `cancel_mobile_host_antifraud_challenge`
 /// introduced in `0.1.9.011`.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 14;
+///
+/// ABI 15: adds `advance_mobile_host_antifraud_step` and `submit_mobile_host_antifraud_quiz` for the
+/// 9-step mobile controlled-side anti-fraud flow.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 15;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {

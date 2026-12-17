@@ -97,9 +97,10 @@ pub use policy::{
     register_native_release_key, set_active_ota_ui_version,
 };
 pub use session_pop::{
-    DEFAULT_DPOP_MAX_SKEW_MS, EXT_KEY_SESSION_BIND, EXT_KEY_SESSION_DPOP, HEADER_SESSION_BIND,
-    HEADER_SESSION_DPOP, MAX_DPOP_TOKEN_BYTES, MAX_SESSION_BIND_BYTES, ParsedSessionDpop,
-    QUERY_KEY_SESSION_DPOP, ServerClockOffset, SessionKeyAlg, SessionKeyBindEnvelope,
+    DEFAULT_DPOP_MAX_SKEW_MS, EXT_KEY_SESSION_BIND, EXT_KEY_SESSION_DPOP, HEADER_DEVICE_FP,
+    HEADER_SESSION_BIND, HEADER_SESSION_DPOP, MAX_DPOP_TOKEN_BYTES, MAX_SESSION_BIND_BYTES,
+    ParsedSessionDpop, QUERY_KEY_SESSION_DPOP, ServerClockOffset, SessionKeyAlg,
+    SessionKeyBindEnvelope,
     SessionKeyChallengeResponse, base64url_decode_nopad, base64url_encode_nopad,
     calibrate_server_clock_from_epoch_ms, calibrate_server_clock_from_http_date,
     canonical_dpop_signing_input, canonical_session_bind_challenge_input,

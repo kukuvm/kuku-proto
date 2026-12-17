@@ -282,7 +282,7 @@ dependencies = [
 [[package]]
 name = "kuku-core"
 version = "0.1.9"
-source = "git+https://github.com/kukuvm/kuku-core.git?branch=main#e339396054690690e68e4c3e34ddb44daf6ebe33"
+source = "git+https://github.com/kukuvm/kuku-core.git?branch=main#427c839a95d896b71f3023bc08863c9af1324925"
 dependencies = [
  "serde",
  "serde_json",

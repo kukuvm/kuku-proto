@@ -924,13 +924,14 @@ pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
                 p.backtrace_scrubbed,
             )
         } else if let Some(sig) = sig_raw {
+            let (head_code, loc, bt) = parse_native_signal_report(&sig);
             let is_win = cfg!(target_os = "windows");
             (
                 if is_win { "win32_seh".into() } else { "native_signal".into() },
-                Some(sig.clone()),
-                format!("Native fatal exception/signal caught by Crash Guardian ({sig})"),
-                None,
-                None,
+                Some(head_code.clone()),
+                format!("Native fatal exception/signal caught by Crash Guardian ({head_code})"),
+                loc,
+                bt,
             )
         } else if let Some(code) = exit_code {
             let hex_u32 = code as u32;
@@ -981,6 +982,44 @@ pub fn run_crash_watchdog_blocking(parent_pid: u32, crash_dir: &Path) {
                     .stderr(std::process::Stdio::null());
                 let _ = dlg.spawn();
             }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn parse_native_signal_report(raw: &str) -> (String, Option<String>, Option<String>) {
+    let mut lines = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or(raw).trim();
+    #[cfg(target_os = "windows")]
+    let head = if let Some(hex) = first.strip_prefix("0x").or_else(|| first.strip_prefix("0X"))
+        && let Ok(code) = u32::from_str_radix(hex, 16)
+    {
+        describe_abnormal_exit_code(code)
+    } else {
+        truncate_chars(&scrub_crash_text(first), 120)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let head = truncate_chars(&scrub_crash_text(first), 120);
+
+    let mut loc: Option<String> = None;
+    let mut detail_lines: Vec<String> = Vec::new();
+    for line in lines {
+        if let Some(rest) = line.strip_prefix("loc=") {
+            let scrubbed = truncate_chars(&scrub_crash_text(rest.trim()), 256);
+            if !scrubbed.is_empty() && loc.is_none() {
+                loc = Some(scrubbed);
+            }
+        } else {
+            let scrubbed = truncate_chars(&scrub_crash_text(line), 240);
+            if !scrubbed.is_empty() {
+                detail_lines.push(scrubbed);
+            }
+        }
+    }
+    let bt = if detail_lines.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&detail_lines.join("\n"), MAX_BACKTRACE_CHARS))
+    };
+    (head, loc, bt)
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1179,6 +1218,8 @@ fn wait_for_parent_process(parent_pid: u32) -> Option<i32> {
 
 #[cfg(target_os = "windows")]
 unsafe fn install_windows_seh_filter() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
     #[repr(C)]
     struct ExceptionRecord {
         exception_code: u32,
@@ -1193,11 +1234,28 @@ unsafe fn install_windows_seh_filter() {
         exception_record: *mut ExceptionRecord,
         context_record: *mut core::ffi::c_void,
     }
-    type TopLevelFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+    type ExceptionFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn SetUnhandledExceptionFilter(filter: Option<TopLevelFilter>) -> Option<TopLevelFilter>;
+        fn SetUnhandledExceptionFilter(filter: Option<ExceptionFilter>) -> Option<ExceptionFilter>;
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: Option<ExceptionFilter>,
+        ) -> *mut core::ffi::c_void;
+        fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const core::ffi::c_void,
+            ph_module: *mut isize,
+        ) -> i32;
+        fn GetModuleFileNameW(h_module: isize, lp_filename: *mut u16, n_size: u32) -> u32;
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            back_trace: *mut *mut core::ffi::c_void,
+            back_trace_hash: *mut u32,
+        ) -> u16;
         fn CreateFileW(
             lp_file_name: *const u16,
             dw_desired_access: u32,
@@ -1217,32 +1275,161 @@ unsafe fn install_windows_seh_filter() {
         fn CloseHandle(h_object: isize) -> i32;
     }
 
-    unsafe extern "system" fn seh_crash_filter(info: *const ExceptionPointers) -> i32 {
+    struct StackBuf {
+        buf: [u8; 2048],
+        len: usize,
+    }
+
+    impl StackBuf {
+        fn new() -> Self {
+            Self {
+                buf: [0u8; 2048],
+                len: 0,
+            }
+        }
+
+        fn push_bytes(&mut self, bytes: &[u8]) {
+            let avail = self.buf.len().saturating_sub(self.len);
+            let n = bytes.len().min(avail);
+            if n > 0 {
+                self.buf[self.len..self.len + n].copy_from_slice(&bytes[..n]);
+                self.len += n;
+            }
+        }
+
+        fn push_hex_u32(&mut self, v: u32) {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            self.push_bytes(b"0x");
+            for i in 0..8 {
+                let nib = ((v >> (28 - i * 4)) & 0xF) as usize;
+                self.push_bytes(&[HEX[nib]]);
+            }
+        }
+
+        fn push_hex_usize(&mut self, v: usize) {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            self.push_bytes(b"0x");
+            let bits = core::mem::size_of::<usize>() * 8;
+            let nibs = bits / 4;
+            let mut started = false;
+            for i in 0..nibs {
+                let shift = bits - 4 - i * 4;
+                let nib = (v >> shift) & 0xF;
+                if nib != 0 || started || i == nibs - 1 {
+                    started = true;
+                    self.push_bytes(&[HEX[nib]]);
+                }
+            }
+        }
+
+        fn push_dec_u32(&mut self, mut v: u32) {
+            let mut tmp = [0u8; 10];
+            let mut idx = tmp.len();
+            if v == 0 {
+                self.push_bytes(b"0");
+                return;
+            }
+            while v > 0 && idx > 0 {
+                idx -= 1;
+                tmp[idx] = b'0' + (v % 10) as u8;
+                v /= 10;
+            }
+            self.push_bytes(&tmp[idx..]);
+        }
+
+        unsafe fn push_module_rva(&mut self, addr: usize) {
+            const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+            const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+            if addr == 0 {
+                self.push_bytes(b"null");
+                return;
+            }
+            let mut h_mod: isize = 0;
+            let ok = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    addr as *const core::ffi::c_void,
+                    &mut h_mod,
+                )
+            };
+            if ok != 0 && h_mod != 0 {
+                let mut wpath = [0u16; 260];
+                let n = unsafe { GetModuleFileNameW(h_mod, wpath.as_mut_ptr(), wpath.len() as u32) }
+                    as usize;
+                let slice = &wpath[..n.min(wpath.len())];
+                let start = slice
+                    .iter()
+                    .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+                    .map(|p| p + 1)
+                    .unwrap_or(0);
+                if start < slice.len() {
+                    for &wc in &slice[start..] {
+                        let b = if (0x20..=0x7E).contains(&wc) {
+                            wc as u8
+                        } else {
+                            b'?'
+                        };
+                        self.push_bytes(&[b]);
+                    }
+                } else {
+                    self.push_bytes(b"mod");
+                }
+                self.push_bytes(b"+");
+                self.push_hex_usize(addr.saturating_sub(h_mod as usize));
+            } else {
+                self.push_bytes(b"unmapped@");
+                self.push_hex_usize(addr);
+            }
+        }
+    }
+
+    static WIN_EXCEPTION_WRITING: AtomicBool = AtomicBool::new(false);
+
+    unsafe fn write_win_exception_report(info: *const ExceptionPointers) {
         const GENERIC_WRITE: u32 = 0x4000_0000;
         const CREATE_ALWAYS: u32 = 2;
         const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
         const INVALID_HANDLE_VALUE: isize = -1;
-        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
-        unsafe {
-            let code = if !info.is_null() && !(*info).exception_record.is_null() {
-                (*(*info).exception_record).exception_code
+        if WIN_EXCEPTION_WRITING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (code, addr) = unsafe {
+            if !info.is_null() && !(*info).exception_record.is_null() {
+                let rec = &*(*info).exception_record;
+                (rec.exception_code, rec.exception_address as usize)
             } else {
-                0xFFFF_FFFF
-            };
-            // Format `0xXXXXXXXX` on stack without heap allocation
-            let mut buf = [0u8; 12];
-            buf[0] = b'0';
-            buf[1] = b'x';
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            for i in 0..8 {
-                let nib = ((code >> (28 - i * 4)) & 0xF) as usize;
-                buf[2 + i] = HEX[nib];
+                (0xFFFF_FFFF, 0usize)
             }
-            buf[10] = b'\r';
-            buf[11] = b'\n';
+        };
 
-            let path_ptr = std::ptr::addr_of!(WIN_SIGNAL_FILE_PATH_W).cast::<u16>();
+        let mut sb = StackBuf::new();
+        sb.push_hex_u32(code);
+        sb.push_bytes(b"\r\nloc=");
+        unsafe { sb.push_module_rva(addr) };
+        sb.push_bytes(b"\r\ntid=");
+        sb.push_dec_u32(unsafe { GetCurrentThreadId() });
+        sb.push_bytes(b"\r\naddr=");
+        sb.push_hex_usize(addr);
+        sb.push_bytes(b" (");
+        unsafe { sb.push_module_rva(addr) };
+        sb.push_bytes(b")\r\n");
+
+        let mut frames = [core::ptr::null_mut(); 16];
+        let captured =
+            unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), core::ptr::null_mut()) }
+                as usize;
+        for (idx, frame_ptr) in frames[..captured.min(frames.len())].iter().enumerate() {
+            sb.push_bytes(b"frame[");
+            sb.push_dec_u32(idx as u32);
+            sb.push_bytes(b"]=");
+            unsafe { sb.push_module_rva(*frame_ptr as usize) };
+            sb.push_bytes(b"\r\n");
+        }
+
+        let path_ptr = std::ptr::addr_of!(WIN_SIGNAL_FILE_PATH_W).cast::<u16>();
+        unsafe {
             if *path_ptr != 0 {
                 let h = CreateFileW(
                     path_ptr,
@@ -1255,15 +1442,46 @@ unsafe fn install_windows_seh_filter() {
                 );
                 if h != INVALID_HANDLE_VALUE && h != 0 {
                     let mut written = 0u32;
-                    let _ = WriteFile(h, buf.as_ptr(), buf.len() as u32, &mut written, core::ptr::null_mut());
+                    let _ = WriteFile(
+                        h,
+                        sb.buf.as_ptr(),
+                        sb.len as u32,
+                        &mut written,
+                        core::ptr::null_mut(),
+                    );
                     let _ = CloseHandle(h);
                 }
             }
-            EXCEPTION_CONTINUE_SEARCH
         }
+        WIN_EXCEPTION_WRITING.store(false, Ordering::Release);
+    }
+
+    unsafe extern "system" fn veh_crash_filter(info: *const ExceptionPointers) -> i32 {
+        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+        let code = unsafe {
+            if !info.is_null() && !(*info).exception_record.is_null() {
+                (*(*info).exception_record).exception_code
+            } else {
+                0
+            }
+        };
+        if matches!(
+            code,
+            0xC000_0374 | 0xC000_0005 | 0xC000_0409 | 0xC000_00FD | 0xC000_001D
+        ) {
+            unsafe { write_win_exception_report(info) };
+        }
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    unsafe extern "system" fn seh_crash_filter(info: *const ExceptionPointers) -> i32 {
+        const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+        unsafe { write_win_exception_report(info) };
+        EXCEPTION_CONTINUE_SEARCH
     }
 
     unsafe {
+        let _ = AddVectoredExceptionHandler(1, Some(veh_crash_filter));
         let _ = SetUnhandledExceptionFilter(Some(seh_crash_filter));
     }
 }

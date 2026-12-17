@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 pub const HEADER_SESSION_DPOP: &str = "x-kuku-dpop";
 /// HTTP request header carrying initial or refreshed device session key binding metadata.
 pub const HEADER_SESSION_BIND: &str = "x-kuku-session-bind";
+/// HTTP request header carrying one-way SHA-256 hardware/device environment fingerprint (`hfp1_<48hex>`).
+pub const HEADER_DEVICE_FP: &str = "x-kuku-device-fp";
 /// Fallback `KrpExtBag` key carrying `HEADER_SESSION_DPOP` when corporate proxies strip custom headers.
 pub const EXT_KEY_SESSION_DPOP: &str = "_dpop";
 /// Fallback `KrpExtBag` key carrying `HEADER_SESSION_BIND` over WebSocket signaling or stripped-header proxies.
@@ -530,6 +532,12 @@ pub struct SessionKeyBindEnvelope {
     /// Optional build-provenance tag bound to `native_ver`, target OS/arch, and `jkt`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_tag_hex: Option<String>,
+    /// Optional one-way SHA-256 hardware fingerprint (`hfp1_<48hex>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_fp: Option<String>,
+    /// Optional sanitized hardware summary (`<model> · <cpu> · <cores>C · <ram>G`, max 120 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hw_summary: Option<String>,
 }
 
 impl SessionKeyBindEnvelope {
@@ -677,6 +685,8 @@ mod tests {
                 "x86_64",
                 &jkt,
             )),
+            hw_fp: Some("hfp1_0123456789abcdef0123456789abcdef0123456789abcdef".into()),
+            hw_summary: Some("Sample-PC · Intel64 · 8C · 16G".into()),
         };
         let encoded = env.encode_compact().expect("encode envelope");
         let decoded = SessionKeyBindEnvelope::decode_compact(&encoded).expect("decode envelope");
