@@ -26,6 +26,8 @@ use serde_json::Value;
 
 /// Extension protocol capability revision advertised by upgraded clients on `/v1/signal`.
 pub const KRP_EXT_PROTO_VERSION: u8 = 1;
+/// Optional server-injected host safety warning payload carried inside `RelayOpen` / `PunchHoleOffer`.
+pub const EXT_KEY_SESSION_SAFETY_NOTICE: &str = "_safety_notice";
 
 /// Maximum top-level or nested keys allowed in a single extension JSON object.
 pub const MAX_EXT_KEYS_PER_MAP: usize = 64;

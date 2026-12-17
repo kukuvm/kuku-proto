@@ -78,11 +78,12 @@ pub use diag::{
     set_diag_memory_only,
 };
 pub use ext::{
-    KRP_EXT_PROTO_VERSION, KrpExtBag, KrpExtPayload, MAX_DIRECTORY_EXT_BYTES,
-    MAX_RELAY_SUBSTREAM_TAG_LEN, MAX_RELAY_SUBSTREAMS_PER_SESSION, MAX_SIGNAL_EXT_BYTES,
-    UnrecognizedEnvelopeProbe, deserialize_lossy_vec, inspect_unrecognized_tagged_json,
-    is_forbidden_prototype_key, is_reserved_server_ext_key, is_valid_ext_schema,
-    is_valid_relay_substream_tag, validate_ext_map_key, validate_ext_value_bounds,
+    EXT_KEY_SESSION_SAFETY_NOTICE, KRP_EXT_PROTO_VERSION, KrpExtBag, KrpExtPayload,
+    MAX_DIRECTORY_EXT_BYTES, MAX_RELAY_SUBSTREAM_TAG_LEN, MAX_RELAY_SUBSTREAMS_PER_SESSION,
+    MAX_SIGNAL_EXT_BYTES, UnrecognizedEnvelopeProbe, deserialize_lossy_vec,
+    inspect_unrecognized_tagged_json, is_forbidden_prototype_key, is_reserved_server_ext_key,
+    is_valid_ext_schema, is_valid_relay_substream_tag, validate_ext_map_key,
+    validate_ext_value_bounds,
 };
 pub use key_chord::{
     HID_MOD_LALT, HID_MOD_LCTRL, HID_MOD_LMETA, HID_MOD_LSHIFT, HID_MOD_RALT, HID_MOD_RCTRL,
