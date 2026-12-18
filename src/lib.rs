@@ -1402,6 +1402,10 @@ pub enum KrpRpcRequest {
     SetAutoClipboard {
         enabled: bool,
     },
+    /// Enables/disables automatic host OS screen lock when this controller disconnects abruptly.
+    SetLockOnDisconnect {
+        enabled: bool,
+    },
     /// Toggles whether the controlled host composites its OS cursor into captured video frames
     /// (`false` in local-cursor absolute mode to avoid double cursors; `true` in locked/relative mouse mode).
     SetCursorCapture {

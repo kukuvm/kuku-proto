@@ -1517,6 +1517,9 @@ pub struct CloudFeedbackSubmitRequest {
     /// (`None` / `Some(true)` binds by default; `Some(false)` forces anonymous unlinked submission).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_account: Option<bool>,
+    /// Explicit user opt-in for outbound email notifications on support replies (`Some(false)` or `None` disables emails).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_notify: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
