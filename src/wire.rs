@@ -70,6 +70,28 @@ pub const MAX_EXT_ENVELOPE_PAYLOAD: usize = 4 * 1024 * 1024;
 pub const TUNNEL_CLOSE_FLAG_EOF: u8 = 0x01;
 /// Flag bit in `TunnelClosePacket::flags` indicating immediate bilateral stream teardown (`RST`).
 pub const TUNNEL_CLOSE_FLAG_RST: u8 = 0x02;
+/// Flag bit in `VideoFrameHeader` flags byte (`packet[2]`) signaling that the payload begins
+/// with a compact [`HybridVideoPrefix`] carrying an atomic `R8UI`-aligned dirty tile bitmap.
+pub const VIDEO_FLAG_HYBRID_MASK: u8 = 0x04;
+/// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for KuKu-GFX v1 lossless tile patch batches.
+pub const EXT_ID_GFX_TILE_PATCH_BATCH_V1: u16 = 0x0102;
+/// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for KuKu-GFX v1 `kuku-tile` cursor bitmaps.
+pub const EXT_ID_GFX_CURSOR_BITMAP_V1: u16 = 0x0103;
+/// Color-matrix flag bit in [`HybridVideoPrefix::color_flags`]: `1` = Full Range (`0..255`), `0` = Limited (`16..235`).
+pub const HYBRID_COLOR_FLAG_FULL_RANGE: u8 = 0x01;
+/// Color-space value in [`HybridVideoPrefix::color_flags`] bits `1..=2` for BT.709.
+pub const HYBRID_COLOR_SPACE_BT709: u8 = 0x00;
+/// Color-space value in [`HybridVideoPrefix::color_flags`] bits `1..=2` for BT.601.
+pub const HYBRID_COLOR_SPACE_BT601: u8 = 0x02;
+/// Color-space value in [`HybridVideoPrefix::color_flags`] bits `1..=2` for BT.2020.
+pub const HYBRID_COLOR_SPACE_BT2020: u8 = 0x04;
+/// Fixed header size of [`HybridVideoPrefix`] (`[mask_len: u16 LE, color_flags: u8, grid_cols: u8]`).
+pub const HYBRID_VIDEO_PREFIX_HEADER_LEN: usize = 4;
+/// Maximum `MoveRectOp` records accepted inside a single [`TilePatchBatch`].
+pub const MAX_TILE_MOVE_RECTS: usize = 256;
+/// Maximum `TilePatchItem` records accepted inside a single [`TilePatchBatch`].
+pub const MAX_TILE_PATCH_ITEMS: usize = 4096;
+
 /// Flag bit in `VideoFrameAck::flags` requesting an immediate keyframe (IDR / full frame).
 pub const VIDEO_ACK_FLAG_REQUEST_KEYFRAME: u8 = 0x01;
 /// Flag bit in `VideoFrameAck::flags` signaling UDP fragment loss observed by the receiver.
@@ -868,6 +890,278 @@ impl KrpInputPacket {
     }
 }
 
+/// Atomic KuKu-GFX v1 dirty-tile prefix co-delivered inside an `OP_VIDEO_FRAME` (`0x10`) payload
+/// whenever [`VIDEO_FLAG_HYBRID_MASK`] is set in `VideoFrameHeader` flags byte (`packet[2]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HybridVideoPrefix<'a> {
+    pub color_flags: u8,
+    pub grid_cols: u8,
+    pub dirty_tile_bitmap: &'a [u8],
+}
+
+/// Rectangular self-copy instruction executed prior to pasting [`TilePatchItem`] tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MoveRectOp {
+    pub src_x: u16,
+    pub src_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub dst_x: u16,
+    pub dst_y: u16,
+}
+
+/// Single `kuku-tile` v1 encoded patch positioned on the `64x64` tile grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TilePatchItem {
+    pub grid_x: u8,
+    pub grid_y: u8,
+    pub payload: Vec<u8>,
+}
+
+/// KuKu-GFX v1 lossless tile patch batch encapsulated inside [`OP_EXT_ENVELOPE`]
+/// (`ext_id = EXT_ID_GFX_TILE_PATCH_BATCH_V1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TilePatchBatch {
+    pub source_id: u16,
+    pub ref_frame_seq: u32,
+    pub canvas_w: u16,
+    pub canvas_h: u16,
+    pub move_rects: Vec<MoveRectOp>,
+    pub patches: Vec<TilePatchItem>,
+}
+
+impl TilePatchBatch {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, KrpError> {
+        if self.move_rects.len() > MAX_TILE_MOVE_RECTS {
+            return Err(KrpError::InvalidWirePacket(
+                "tile patch batch exceeds MAX_TILE_MOVE_RECTS".into(),
+            ));
+        }
+        if self.patches.len() > MAX_TILE_PATCH_ITEMS {
+            return Err(KrpError::InvalidWirePacket(
+                "tile patch batch exceeds MAX_TILE_PATCH_ITEMS".into(),
+            ));
+        }
+        let mut total = 14usize + self.move_rects.len() * 12;
+        for item in &self.patches {
+            if item.payload.len() > u16::MAX as usize {
+                return Err(KrpError::InvalidWirePacket(
+                    "tile patch payload exceeds u16::MAX bytes".into(),
+                ));
+            }
+            total = total
+                .checked_add(4 + item.payload.len())
+                .ok_or_else(|| KrpError::InvalidWirePacket("tile patch batch size overflow".into()))?;
+        }
+        if total > MAX_EXT_ENVELOPE_PAYLOAD {
+            return Err(KrpError::InvalidWirePacket(
+                "tile patch batch exceeds MAX_EXT_ENVELOPE_PAYLOAD".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.source_id.to_le_bytes());
+        out.extend_from_slice(&self.ref_frame_seq.to_le_bytes());
+        out.extend_from_slice(&self.canvas_w.to_le_bytes());
+        out.extend_from_slice(&self.canvas_h.to_le_bytes());
+        out.extend_from_slice(&(self.move_rects.len() as u16).to_le_bytes());
+        for mv in &self.move_rects {
+            out.extend_from_slice(&mv.src_x.to_le_bytes());
+            out.extend_from_slice(&mv.src_y.to_le_bytes());
+            out.extend_from_slice(&mv.width.to_le_bytes());
+            out.extend_from_slice(&mv.height.to_le_bytes());
+            out.extend_from_slice(&mv.dst_x.to_le_bytes());
+            out.extend_from_slice(&mv.dst_y.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.patches.len() as u16).to_le_bytes());
+        for item in &self.patches {
+            out.push(item.grid_x);
+            out.push(item.grid_y);
+            out.extend_from_slice(&(item.payload.len() as u16).to_le_bytes());
+            out.extend_from_slice(&item.payload);
+        }
+        Ok(out)
+    }
+
+    pub fn encode_ext_packet(&self) -> Result<Vec<u8>, KrpError> {
+        let payload = self.encode_payload()?;
+        KrpBinaryExtPacket {
+            flags: 0,
+            ext_id: EXT_ID_GFX_TILE_PATCH_BATCH_V1,
+            payload,
+        }
+        .encode()
+    }
+
+    pub fn decode_payload(buf: &[u8]) -> Result<Self, KrpError> {
+        if buf.len() < 14 {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated tile patch batch header".into(),
+            ));
+        }
+        let source_id = u16::from_le_bytes([buf[0], buf[1]]);
+        let ref_frame_seq = u32::from_le_bytes([buf[2], buf[3], buf[4], buf[5]]);
+        let canvas_w = u16::from_le_bytes([buf[6], buf[7]]);
+        let canvas_h = u16::from_le_bytes([buf[8], buf[9]]);
+        let move_count = u16::from_le_bytes([buf[10], buf[11]]) as usize;
+        if move_count > MAX_TILE_MOVE_RECTS {
+            return Err(KrpError::InvalidWirePacket(
+                "tile patch move_count exceeds limit".into(),
+            ));
+        }
+        let mut pos = 12usize;
+        let moves_bytes = move_count
+            .checked_mul(12)
+            .ok_or_else(|| KrpError::InvalidWirePacket("move_rects size overflow".into()))?;
+        if buf.len() < pos + moves_bytes + 2 {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated tile patch move_rects".into(),
+            ));
+        }
+        let mut move_rects = Vec::with_capacity(move_count);
+        for _ in 0..move_count {
+            move_rects.push(MoveRectOp {
+                src_x: u16::from_le_bytes([buf[pos], buf[pos + 1]]),
+                src_y: u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]),
+                width: u16::from_le_bytes([buf[pos + 4], buf[pos + 5]]),
+                height: u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]),
+                dst_x: u16::from_le_bytes([buf[pos + 8], buf[pos + 9]]),
+                dst_y: u16::from_le_bytes([buf[pos + 10], buf[pos + 11]]),
+            });
+            pos += 12;
+        }
+        let patch_count = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+        pos += 2;
+        if patch_count > MAX_TILE_PATCH_ITEMS {
+            return Err(KrpError::InvalidWirePacket(
+                "tile patch patch_count exceeds limit".into(),
+            ));
+        }
+        let mut patches = Vec::with_capacity(patch_count);
+        for _ in 0..patch_count {
+            if buf.len() < pos + 4 {
+                return Err(KrpError::InvalidWirePacket(
+                    "truncated tile patch item header".into(),
+                ));
+            }
+            let grid_x = buf[pos];
+            let grid_y = buf[pos + 1];
+            let payload_len = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
+            pos += 4;
+            if buf.len() < pos + payload_len {
+                return Err(KrpError::InvalidWirePacket(
+                    "truncated tile patch item payload".into(),
+                ));
+            }
+            patches.push(TilePatchItem {
+                grid_x,
+                grid_y,
+                payload: buf[pos..pos + payload_len].to_vec(),
+            });
+            pos += payload_len;
+        }
+        Ok(Self {
+            source_id,
+            ref_frame_seq,
+            canvas_w,
+            canvas_h,
+            move_rects,
+            patches,
+        })
+    }
+}
+
+/// Custom hardware cursor RGBA bitmap compressed via `kuku-tile` v1 (`ext_id = EXT_ID_GFX_CURSOR_BITMAP_V1`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GfxCursorBitmapPacket {
+    pub source_id: u16,
+    pub shape_hash: u64,
+    /// High bit (`CURSOR_HOT_X_FLAG_RELATIVE_HINT = 0x8000`) matches [`CursorShapeSync::hot_x`].
+    pub hot_x: u16,
+    pub hot_y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub tile_payload: Vec<u8>,
+}
+
+impl GfxCursorBitmapPacket {
+    pub const fn relative_mode_hint(&self) -> bool {
+        (self.hot_x & CURSOR_HOT_X_FLAG_RELATIVE_HINT) != 0
+    }
+
+    pub const fn hotspot_x(&self) -> u16 {
+        self.hot_x & !CURSOR_HOT_X_FLAG_RELATIVE_HINT
+    }
+
+    pub fn encode_payload(&self) -> Result<Vec<u8>, KrpError> {
+        if !(1..=256).contains(&self.width) || !(1..=256).contains(&self.height) {
+            return Err(KrpError::InvalidWirePacket(
+                "cursor bitmap dimensions must be 1..=256".into(),
+            ));
+        }
+        if self.tile_payload.len() > u16::MAX as usize {
+            return Err(KrpError::InvalidWirePacket(
+                "cursor bitmap payload exceeds u16::MAX bytes".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(20 + self.tile_payload.len());
+        out.extend_from_slice(&self.source_id.to_le_bytes());
+        out.extend_from_slice(&self.shape_hash.to_le_bytes());
+        out.extend_from_slice(&self.hot_x.to_le_bytes());
+        out.extend_from_slice(&self.hot_y.to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&(self.tile_payload.len() as u16).to_le_bytes());
+        out.extend_from_slice(&self.tile_payload);
+        Ok(out)
+    }
+
+    pub fn encode_ext_packet(&self) -> Result<Vec<u8>, KrpError> {
+        let payload = self.encode_payload()?;
+        KrpBinaryExtPacket {
+            flags: 0,
+            ext_id: EXT_ID_GFX_CURSOR_BITMAP_V1,
+            payload,
+        }
+        .encode()
+    }
+
+    pub fn decode_payload(buf: &[u8]) -> Result<Self, KrpError> {
+        if buf.len() < 20 {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated cursor bitmap header".into(),
+            ));
+        }
+        let source_id = u16::from_le_bytes([buf[0], buf[1]]);
+        let shape_hash = u64::from_le_bytes([
+            buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+        ]);
+        let hot_x = u16::from_le_bytes([buf[10], buf[11]]);
+        let hot_y = u16::from_le_bytes([buf[12], buf[13]]);
+        let width = u16::from_le_bytes([buf[14], buf[15]]);
+        let height = u16::from_le_bytes([buf[16], buf[17]]);
+        if !(1..=256).contains(&width) || !(1..=256).contains(&height) {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid cursor bitmap dimensions".into(),
+            ));
+        }
+        let tile_len = u16::from_le_bytes([buf[18], buf[19]]) as usize;
+        if buf.len() < 20 + tile_len {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated cursor bitmap payload".into(),
+            ));
+        }
+        Ok(Self {
+            source_id,
+            shape_hash,
+            hot_x,
+            hot_y,
+            width,
+            height,
+            tile_payload: buf[20..20 + tile_len].to_vec(),
+        })
+    }
+}
+
 /// Decoded header of a `ch-video` frame (`OP_VIDEO_FRAME = 0x10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoFrameHeader {
@@ -898,6 +1192,80 @@ impl VideoFrameHeader {
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(payload);
         out
+    }
+
+    /// Encodes an `OP_VIDEO_FRAME` carrying an atomic [`HybridVideoPrefix`] ahead of `bitstream`
+    /// (`VIDEO_FLAG_HYBRID_MASK` set in byte 2).
+    pub fn encode_with_hybrid_prefix(
+        &self,
+        prefix: &HybridVideoPrefix<'_>,
+        bitstream: &[u8],
+    ) -> Result<Vec<u8>, KrpError> {
+        if prefix.dirty_tile_bitmap.len() > u16::MAX as usize {
+            return Err(KrpError::InvalidWirePacket(
+                "hybrid dirty_tile_bitmap exceeds u16::MAX bytes".into(),
+            ));
+        }
+        let mask_len = prefix.dirty_tile_bitmap.len();
+        let total_payload = HYBRID_VIDEO_PREFIX_HEADER_LEN
+            .checked_add(mask_len)
+            .and_then(|v| v.checked_add(bitstream.len()))
+            .ok_or_else(|| KrpError::InvalidWirePacket("hybrid video payload overflow".into()))?;
+        let total_payload_u32 = u32::try_from(total_payload)
+            .map_err(|_| KrpError::InvalidWirePacket("hybrid video payload exceeds u32".into()))?;
+        let mut out = Vec::with_capacity(VIDEO_HEADER_LEN + total_payload);
+        out.push(OP_VIDEO_FRAME);
+        out.push(self.codec as u8);
+        let flags = u8::from(self.keyframe) | (u8::from(self.yuv444) << 1) | VIDEO_FLAG_HYBRID_MASK;
+        out.push(flags);
+        out.push(0); // reserved
+        out.extend_from_slice(&self.source_id.to_le_bytes());
+        out.extend_from_slice(&self.rotation_deg.to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&total_payload_u32.to_le_bytes());
+        out.extend_from_slice(&(mask_len as u16).to_le_bytes());
+        out.push(prefix.color_flags);
+        out.push(prefix.grid_cols);
+        out.extend_from_slice(prefix.dirty_tile_bitmap);
+        out.extend_from_slice(bitstream);
+        Ok(out)
+    }
+
+    /// Decodes an `OP_VIDEO_FRAME`, optionally extracting its atomic [`HybridVideoPrefix`]
+    /// when [`VIDEO_FLAG_HYBRID_MASK`] is set.
+    pub fn decode_packet_with_hybrid(
+        packet: &[u8],
+    ) -> Result<(Self, Option<HybridVideoPrefix<'_>>, &[u8]), KrpError> {
+        let (hdr, body) = Self::decode_packet(packet)?;
+        if (packet[2] & VIDEO_FLAG_HYBRID_MASK) == 0 {
+            return Ok((hdr, None, body));
+        }
+        if body.len() < HYBRID_VIDEO_PREFIX_HEADER_LEN {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated hybrid video prefix header".into(),
+            ));
+        }
+        let mask_len = u16::from_le_bytes([body[0], body[1]]) as usize;
+        let color_flags = body[2];
+        let grid_cols = body[3];
+        if body.len() < HYBRID_VIDEO_PREFIX_HEADER_LEN + mask_len {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated hybrid dirty_tile_bitmap".into(),
+            ));
+        }
+        let bitmap = &body[HYBRID_VIDEO_PREFIX_HEADER_LEN..HYBRID_VIDEO_PREFIX_HEADER_LEN + mask_len];
+        let bitstream = &body[HYBRID_VIDEO_PREFIX_HEADER_LEN + mask_len..];
+        Ok((
+            hdr,
+            Some(HybridVideoPrefix {
+                color_flags,
+                grid_cols,
+                dirty_tile_bitmap: bitmap,
+            }),
+            bitstream,
+        ))
     }
 
     pub fn decode_packet(packet: &[u8]) -> Result<(Self, &[u8]), KrpError> {
@@ -2378,5 +2746,107 @@ mod wire_lock_flag_tests {
         let close_dec = TunnelClosePacket::decode(&close_raw).expect("forward-compat close flags");
         assert!(close_dec.is_eof());
         assert!(!close_dec.is_reset());
+    }
+
+    #[test]
+    fn hybrid_video_prefix_tile_batch_and_cursor_bitmap_roundtrip() {
+        let hdr = VideoFrameHeader {
+            codec: VideoFrameCodec::H264AnnexB,
+            keyframe: false,
+            yuv444: false,
+            source_id: 2,
+            rotation_deg: 0,
+            width: 1920,
+            height: 1080,
+            seq: 104,
+            payload_len: 0,
+        };
+        let mask = [0xAAu8, 0x55, 0x0F, 0xF0];
+        let prefix = HybridVideoPrefix {
+            color_flags: HYBRID_COLOR_SPACE_BT709 | HYBRID_COLOR_FLAG_FULL_RANGE,
+            grid_cols: 30,
+            dirty_tile_bitmap: &mask,
+        };
+        let bitstream = [0x00, 0x00, 0x00, 0x01, 0x61, 0x88];
+        let wire = hdr
+            .encode_with_hybrid_prefix(&prefix, &bitstream)
+            .expect("encode hybrid video frame");
+        let (dec_hdr, dec_prefix, dec_bs) =
+            VideoFrameHeader::decode_packet_with_hybrid(&wire).expect("decode hybrid video frame");
+        assert_eq!(dec_hdr.seq, 104);
+        assert_eq!(dec_hdr.source_id, 2);
+        assert_eq!(dec_prefix, Some(prefix));
+        assert_eq!(dec_bs, bitstream.as_slice());
+
+        // Classic frame without VIDEO_FLAG_HYBRID_MASK decodes with None prefix.
+        let classic = hdr.encode_with_payload(&bitstream);
+        let (_, classic_prefix, classic_bs) =
+            VideoFrameHeader::decode_packet_with_hybrid(&classic).expect("decode classic");
+        assert!(classic_prefix.is_none());
+        assert_eq!(classic_bs, bitstream.as_slice());
+
+        // Truncated hybrid prefix fails cleanly.
+        let mut trunc = wire[..VIDEO_HEADER_LEN + 2].to_vec();
+        let trunc_len = (trunc.len() - VIDEO_HEADER_LEN) as u32;
+        trunc[20..24].copy_from_slice(&trunc_len.to_le_bytes());
+        assert!(VideoFrameHeader::decode_packet_with_hybrid(&trunc).is_err());
+
+        // TilePatchBatch roundtrip through OP_EXT_ENVELOPE.
+        let batch = TilePatchBatch {
+            source_id: 2,
+            ref_frame_seq: 104,
+            canvas_w: 1920,
+            canvas_h: 1080,
+            move_rects: vec![MoveRectOp {
+                src_x: 0,
+                src_y: 64,
+                width: 1920,
+                height: 960,
+                dst_x: 0,
+                dst_y: 0,
+            }],
+            patches: vec![
+                TilePatchItem {
+                    grid_x: 3,
+                    grid_y: 5,
+                    payload: vec![0x01, 0x1E, 0x1E, 0x1E],
+                },
+                TilePatchItem {
+                    grid_x: 29,
+                    grid_y: 16,
+                    payload: vec![0x00, 63, 55, 0xFF, 0x00, 0xAA],
+                },
+            ],
+        };
+        let ext_wire = batch.encode_ext_packet().expect("encode tile patch batch");
+        let ext = KrpBinaryExtPacket::decode(&ext_wire).expect("decode ext envelope");
+        assert_eq!(ext.ext_id, EXT_ID_GFX_TILE_PATCH_BATCH_V1);
+        assert!(!ext.must_understand());
+        assert_eq!(
+            TilePatchBatch::decode_payload(&ext.payload).expect("decode tile batch"),
+            batch
+        );
+        assert!(TilePatchBatch::decode_payload(&ext.payload[..10]).is_err());
+
+        // GfxCursorBitmapPacket roundtrip + relative mode hint flag.
+        let cur = GfxCursorBitmapPacket {
+            source_id: 1,
+            shape_hash: 0x0102_0304_0506_0708,
+            hot_x: 12 | CURSOR_HOT_X_FLAG_RELATIVE_HINT,
+            hot_y: 7,
+            width: 32,
+            height: 32,
+            tile_payload: vec![0x04, 31, 31, 0, 0, 0, 0],
+        };
+        assert!(cur.relative_mode_hint());
+        assert_eq!(cur.hotspot_x(), 12);
+        let cur_wire = cur.encode_ext_packet().expect("encode cursor bitmap");
+        let cur_ext = KrpBinaryExtPacket::decode(&cur_wire).expect("decode cursor ext");
+        assert_eq!(cur_ext.ext_id, EXT_ID_GFX_CURSOR_BITMAP_V1);
+        assert_eq!(
+            GfxCursorBitmapPacket::decode_payload(&cur_ext.payload).expect("decode cursor"),
+            cur
+        );
+        assert!(GfxCursorBitmapPacket::decode_payload(&cur_ext.payload[..8]).is_err());
     }
 }

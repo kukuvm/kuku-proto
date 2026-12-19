@@ -117,11 +117,15 @@ pub use wire::{
     AUDIO_UPLINK_HEADER_LEN, AudioFrameHeader, AudioUplinkHeader,
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
     DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EXT_ENVELOPE_HEADER_LEN,
-    EXT_PACKET_FLAG_MUST_UNDERSTAND, HID_LOCK_FLAG_CAPS_ON, HID_LOCK_FLAG_CAPS_SYNC,
-    HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC, INPUT_ACK_LEN, ImaAdpcmMonoEncoder,
-    ImaAdpcmStereoEncoder,
+    EXT_ID_GFX_CURSOR_BITMAP_V1, EXT_ID_GFX_TILE_PATCH_BATCH_V1,
+    EXT_PACKET_FLAG_MUST_UNDERSTAND, GfxCursorBitmapPacket, HID_LOCK_FLAG_CAPS_ON,
+    HID_LOCK_FLAG_CAPS_SYNC, HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC,
+    HYBRID_COLOR_FLAG_FULL_RANGE, HYBRID_COLOR_SPACE_BT601, HYBRID_COLOR_SPACE_BT709,
+    HYBRID_COLOR_SPACE_BT2020, HYBRID_VIDEO_PREFIX_HEADER_LEN, HybridVideoPrefix,
+    INPUT_ACK_LEN, ImaAdpcmMonoEncoder, ImaAdpcmStereoEncoder,
     InputAckPacket, InputAckStatus, KrpBinaryExtPacket, KrpInputPacket,
-    MAX_EXT_ENVELOPE_PAYLOAD, MAX_TERM_DATA_CHUNK, MAX_TUNNEL_DATA_CHUNK, NavActionCode,
+    MAX_EXT_ENVELOPE_PAYLOAD, MAX_TERM_DATA_CHUNK, MAX_TILE_MOVE_RECTS, MAX_TILE_PATCH_ITEMS,
+    MAX_TUNNEL_DATA_CHUNK, MoveRectOp, NavActionCode,
     OP_AUDIO_FRAME, OP_AUDIO_UPLINK_FRAME, OP_CURSOR_SHAPE_SYNC, OP_EXT_ENVELOPE, OP_INPUT_ACK,
     OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION,
     OP_INPUT_POINTER_MOUSE, OP_INPUT_RELEASE_ALL, OP_INPUT_TARGET_BIND, OP_INPUT_TEXT_COMMIT,
@@ -135,9 +139,10 @@ pub use wire::{
     TUNNEL_CLOSE_FLAG_EOF, TUNNEL_CLOSE_FLAG_RST, TUNNEL_CLOSE_LEN, TUNNEL_DATA_HEADER_LEN,
     TermAckPacket, TermResizePacket,
     TermSignalCode, TermSignalPacket, TrackpadGestureKind, TrackpadGesturePhase, TunnelAckPacket,
-    TunnelClosePacket, VIDEO_ACK_EXT_LEN,
+    TunnelClosePacket, TilePatchBatch, TilePatchItem, VIDEO_ACK_EXT_LEN,
     VIDEO_ACK_FLAG_FEC_RECOVERED,
-    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN, VIDEO_HEADER_LEN,
+    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN,
+    VIDEO_FLAG_HYBRID_MASK, VIDEO_HEADER_LEN,
     VideoFrameAck, VideoFrameCodec, VideoFrameHeader, WHEEL_MOMENTUM_BEGIN,
     WHEEL_MOMENTUM_CONTINUE, WHEEL_MOMENTUM_END, WHEEL_MOMENTUM_NONE, WHEEL_PHASE_BEGAN,
     WHEEL_PHASE_CANCELLED, WHEEL_PHASE_CHANGED, WHEEL_PHASE_ENDED, WHEEL_PHASE_MAY_BEGIN,
@@ -369,6 +374,30 @@ pub enum MicUplinkMode {
     PushToTalk,
 }
 
+/// Active KuKu-GFX hybrid rendering pipeline mode (`docs/34` §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridGfxPipelineMode {
+    #[default]
+    ClassicVideo,
+    HybridGfxV1,
+    PureTileLite,
+}
+
+/// Reason why KuKu-GFX stayed on or fell back to `ClassicVideo` (`docs/34` §2.3 & §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HybridGfxFallbackReason {
+    UserOff,
+    DecodeError,
+    CompositorError,
+    CpuOverload,
+    MemoryPressure,
+    PrivacyBlackout,
+    HostPolicyDisabled,
+    Unsupported,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCapabilities {
     #[serde(default, deserialize_with = "crate::ext::deserialize_lossy_vec")]
@@ -385,6 +414,12 @@ pub struct MediaCapabilities {
     /// Supported uplink mono sample rates in Hz (standard `[48000, 16000]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mic_sample_rates: Vec<u32>,
+    /// Whether this host supports experimental KuKu-GFX v1 hybrid lossless tile sharpening (`docs/34`).
+    #[serde(default)]
+    pub supports_hybrid_gfx_v1: bool,
+    /// Whether this host supports pure `kuku-tile` + `MoveRect` mode when no hardware encoder exists.
+    #[serde(default)]
+    pub supports_pure_tile_lite: bool,
     #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
     pub ext: KrpExtBag,
 }
@@ -661,6 +696,8 @@ impl TargetCapabilities {
                 supports_mic_uplink: false,
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
+                supports_hybrid_gfx_v1: true,
+                supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -725,6 +762,8 @@ impl TargetCapabilities {
                 supports_mic_uplink: false,
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
+                supports_hybrid_gfx_v1: true,
+                supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -762,7 +801,8 @@ impl TargetCapabilities {
     /// Capabilities advertised by a Windows / macOS / Linux desktop controlled host running `KuKu Remote`.
     /// Note: `KuKuVM` never acts as a macOS desktop host — desktop targets are hosted exclusively by `kuku-remote`.
     pub fn for_desktop_host(kind: RemoteNodeKind, monitor_count: u8, max_hz: u32) -> Self {
-        let codecs = if matches!(kind, RemoteNodeKind::LinuxDesktop) && max_hz == 0 {
+        let codecs_empty = matches!(kind, RemoteNodeKind::LinuxDesktop) && max_hz == 0;
+        let codecs = if codecs_empty {
             Vec::new()
         } else {
             vec![
@@ -786,6 +826,8 @@ impl TargetCapabilities {
                 supports_mic_uplink: false,
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
+                supports_hybrid_gfx_v1: !codecs_empty,
+                supports_pure_tile_lite: !codecs_empty,
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -860,6 +902,8 @@ impl TargetCapabilities {
                 supports_mic_uplink: false,
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
+                supports_hybrid_gfx_v1: false,
+                supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -924,6 +968,8 @@ impl TargetCapabilities {
                 supports_mic_uplink: false,
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
+                supports_hybrid_gfx_v1: false,
+                supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -973,6 +1019,8 @@ impl TargetCapabilities {
                 supports_mic_uplink: false,
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
+                supports_hybrid_gfx_v1: false,
+                supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -1357,6 +1405,12 @@ pub enum KrpRpcRequest {
         /// Optional preferred video codec (`Auto` / `H264` / `Hevc` / `Av1` / `Vp9`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preferred_codec: Option<PreferredVideoCodec>,
+        /// Optional experimental KuKu-GFX v1 hybrid lossless tile sharpening request (`docs/34`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hybrid_gfx: Option<bool>,
+        /// Optional KuKu-GFX v1 idle patch burst bitrate ceiling (kbps).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_patch_kbps: Option<u32>,
     },
     UnsubscribeStream,
     UnsubscribeStreamSlot {
@@ -1475,6 +1529,10 @@ pub enum KrpRpcRequest {
         crop: Option<CropRect>,
         #[serde(default)]
         mcp_origin: bool,
+        /// Optional previously displayed 64-bit perceptual `dhash64`; when matched, the host
+        /// skips PNG encoding and returns an empty `png_base64` with the matching `dhash64`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_dhash64: Option<u64>,
     },
     /// Queries the semantic accessibility / window control tree (`kuku_ui_tree`, `docs/11` §10.1 & §14 `T4`).
     InspectUiTree {
@@ -1514,6 +1572,23 @@ pub enum KrpRpcRequest {
         /// Optional preferred video codec (`Auto` / `H264` / `Hevc` / `Av1` / `Vp9`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preferred_codec: Option<PreferredVideoCodec>,
+        /// Optional experimental KuKu-GFX v1 hybrid lossless tile sharpening toggle (`docs/34`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hybrid_gfx: Option<bool>,
+        /// Optional KuKu-GFX v1 idle patch burst bitrate ceiling (kbps).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_patch_kbps: Option<u32>,
+    },
+    /// Dynamically toggles experimental KuKu-GFX v1 hybrid lossless tile sharpening (`docs/34` §5.1).
+    SetHybridGfxMode {
+        target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_slot: Option<u16>,
+        enable_hybrid: bool,
+        request_idr: bool,
+        max_patch_kbps: u32,
+        #[serde(default)]
+        allow_pure_tile_lite: bool,
     },
     /// Dispatches an OS-level shortcut combo (e.g. `alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`).
     SendKeyCombo {
@@ -2002,6 +2077,14 @@ pub enum KrpRpcMessage {
     HostIdentityUpdated {
         host_id: String,
         host_name: String,
+    },
+    /// Host acknowledgement for `SetHybridGfxMode` or proactive circuit-breaker fallback (`docs/34` §5.1).
+    HybridGfxModeAck {
+        target_id: String,
+        stream_slot: u16,
+        active_pipeline: HybridGfxPipelineMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fallback_reason: Option<HybridGfxFallbackReason>,
     },
     AppsList {
         target_id: String,
@@ -3065,21 +3148,29 @@ mod tests {
             yuv444: Some(true),
             data_saver: Some(true),
             preferred_codec: Some(PreferredVideoCodec::Av1),
+            hybrid_gfx: Some(true),
+            max_patch_kbps: Some(12_000),
         };
         let yuv_sq_json = serde_json::to_string(&yuv_sq).unwrap();
         assert!(yuv_sq_json.contains("\"yuv444\":true"));
         assert!(yuv_sq_json.contains("\"data_saver\":true"));
         assert!(yuv_sq_json.contains("\"preferred_codec\":\"av1\""));
+        assert!(yuv_sq_json.contains("\"hybrid_gfx\":true"));
+        assert!(yuv_sq_json.contains("\"max_patch_kbps\":12000"));
         match serde_json::from_str::<KrpRpcRequest>(&yuv_sq_json).unwrap() {
             KrpRpcRequest::SetStreamQuality {
                 yuv444,
                 data_saver,
                 preferred_codec,
+                hybrid_gfx,
+                max_patch_kbps,
                 ..
             } => {
                 assert_eq!(yuv444, Some(true));
                 assert_eq!(data_saver, Some(true));
                 assert_eq!(preferred_codec, Some(PreferredVideoCodec::Av1));
+                assert_eq!(hybrid_gfx, Some(true));
+                assert_eq!(max_patch_kbps, Some(12_000));
             }
             other => panic!("expected SetStreamQuality, got {other:?}"),
         }
@@ -3107,12 +3198,16 @@ mod tests {
                 accepted_codecs,
                 stream_slot,
                 preferred_codec,
+                hybrid_gfx,
+                max_patch_kbps,
             } => {
                 assert_eq!(target_id, "display-0");
                 assert_eq!(max_fps, 60);
                 assert!(accepted_codecs.is_empty());
                 assert_eq!(stream_slot, None);
                 assert_eq!(preferred_codec, None);
+                assert_eq!(hybrid_gfx, None);
+                assert_eq!(max_patch_kbps, None);
             }
             other => panic!("expected SubscribeStream, got {other:?}"),
         }
@@ -3123,6 +3218,8 @@ mod tests {
             accepted_codecs: Vec::new(),
             stream_slot: None,
             preferred_codec: None,
+            hybrid_gfx: None,
+            max_patch_kbps: None,
         })
         .unwrap();
         assert!(
@@ -3133,6 +3230,10 @@ mod tests {
             !primary_sub_json.contains("preferred_codec"),
             "None preferred_codec must be omitted on wire for legacy host compatibility"
         );
+        assert!(
+            !primary_sub_json.contains("hybrid_gfx"),
+            "None hybrid_gfx must be omitted on wire for legacy host compatibility"
+        );
 
         let slot_sub = KrpRpcRequest::SubscribeStream {
             target_id: "display-1".into(),
@@ -3140,6 +3241,8 @@ mod tests {
             accepted_codecs: vec![VideoFrameCodec::Av1, VideoFrameCodec::Vp9, VideoFrameCodec::H264AnnexB],
             stream_slot: Some(2),
             preferred_codec: Some(PreferredVideoCodec::Hevc),
+            hybrid_gfx: Some(false),
+            max_patch_kbps: Some(8_000),
         };
         let slot_sub_json = serde_json::to_string(&slot_sub).unwrap();
         assert!(slot_sub_json.contains("\"stream_slot\":2"));
@@ -3152,6 +3255,8 @@ mod tests {
                 stream_slot,
                 preferred_codec,
                 accepted_codecs,
+                hybrid_gfx,
+                max_patch_kbps,
                 ..
             } => {
                 assert_eq!(target_id, "display-1");
@@ -3159,8 +3264,35 @@ mod tests {
                 assert_eq!(preferred_codec, Some(PreferredVideoCodec::Hevc));
                 assert!(accepted_codecs.contains(&VideoFrameCodec::Av1));
                 assert!(accepted_codecs.contains(&VideoFrameCodec::Vp9));
+                assert_eq!(hybrid_gfx, Some(false));
+                assert_eq!(max_patch_kbps, Some(8_000));
             }
             other => panic!("expected SubscribeStream, got {other:?}"),
+        }
+        let legacy_thumb: KrpRpcRequest = serde_json::from_value(serde_json::json!({
+            "method": "capture_thumbnail",
+            "params": { "target_id": "display-0", "max_width": 480 }
+        }))
+        .unwrap();
+        match legacy_thumb {
+            KrpRpcRequest::CaptureThumbnail { known_dhash64, .. } => {
+                assert_eq!(known_dhash64, None);
+            }
+            other => panic!("expected CaptureThumbnail, got {other:?}"),
+        }
+        let dhash_thumb = serde_json::to_string(&KrpRpcRequest::CaptureThumbnail {
+            target_id: "display-0".into(),
+            max_width: 480,
+            crop: None,
+            mcp_origin: false,
+            known_dhash64: Some(0x0123_4567_89ab_cdef),
+        })
+        .unwrap();
+        match serde_json::from_str::<KrpRpcRequest>(&dhash_thumb).unwrap() {
+            KrpRpcRequest::CaptureThumbnail { known_dhash64, .. } => {
+                assert_eq!(known_dhash64, Some(0x0123_4567_89ab_cdef));
+            }
+            other => panic!("expected CaptureThumbnail, got {other:?}"),
         }
         assert_eq!(VideoFrameCodec::from_u8(9), Some(VideoFrameCodec::Av1));
         assert_eq!(VideoFrameCodec::from_u8(10), Some(VideoFrameCodec::Vp9));
@@ -3747,6 +3879,66 @@ mod tests {
             parsed_pending,
             KrpRpcMessage::AuthPending {
                 host_totp_mode: HostTotpMode::Off,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn hybrid_gfx_media_caps_and_rpc_backward_compat() {
+        let legacy_caps = serde_json::json!({
+            "codecs": ["H264AnnexB"],
+            "supports_yuv444": false,
+            "supports_audio_capture": false,
+            "max_refresh_rate": 60
+        });
+        let parsed_caps: MediaCapabilities = serde_json::from_value(legacy_caps).unwrap();
+        assert!(!parsed_caps.supports_hybrid_gfx_v1);
+        assert!(!parsed_caps.supports_pure_tile_lite);
+
+        let desktop = TargetCapabilities::for_desktop_host(RemoteNodeKind::MacOsDesktop, 1, 120);
+        assert!(desktop.media.supports_hybrid_gfx_v1);
+        assert!(desktop.media.supports_pure_tile_lite);
+
+        let headless = TargetCapabilities::for_desktop_host(RemoteNodeKind::LinuxDesktop, 1, 0);
+        assert!(!headless.media.supports_hybrid_gfx_v1);
+        assert!(!headless.media.supports_pure_tile_lite);
+
+        let req = KrpRpcRequest::SetHybridGfxMode {
+            target_id: "display-0".into(),
+            stream_slot: Some(1),
+            enable_hybrid: true,
+            request_idr: false,
+            max_patch_kbps: 12_000,
+            allow_pure_tile_lite: true,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        let req_dec: KrpRpcRequest = serde_json::from_str(&req_json).unwrap();
+        assert!(matches!(
+            req_dec,
+            KrpRpcRequest::SetHybridGfxMode {
+                stream_slot: Some(1),
+                enable_hybrid: true,
+                max_patch_kbps: 12_000,
+                allow_pure_tile_lite: true,
+                ..
+            }
+        ));
+
+        let ack = KrpRpcMessage::HybridGfxModeAck {
+            target_id: "display-0".into(),
+            stream_slot: 1,
+            active_pipeline: HybridGfxPipelineMode::HybridGfxV1,
+            fallback_reason: Some(HybridGfxFallbackReason::CpuOverload),
+        };
+        let ack_json = serde_json::to_string(&ack).unwrap();
+        let ack_dec: KrpRpcMessage = serde_json::from_str(&ack_json).unwrap();
+        assert!(matches!(
+            ack_dec,
+            KrpRpcMessage::HybridGfxModeAck {
+                stream_slot: 1,
+                active_pipeline: HybridGfxPipelineMode::HybridGfxV1,
+                fallback_reason: Some(HybridGfxFallbackReason::CpuOverload),
                 ..
             }
         ));
