@@ -333,6 +333,8 @@ pub enum VideoFrameCodec {
     ZlibRgb565 = 6,
     ZlibRgb565Delta = 7,
     H264Yuv444Dual = 8,
+    Av1 = 9,
+    Vp9 = 10,
 }
 
 impl VideoFrameCodec {
@@ -346,7 +348,30 @@ impl VideoFrameCodec {
             6 => Some(Self::ZlibRgb565),
             7 => Some(Self::ZlibRgb565Delta),
             8 => Some(Self::H264Yuv444Dual),
+            9 => Some(Self::Av1),
+            10 => Some(Self::Vp9),
             _ => None,
+        }
+    }
+
+    pub const fn is_compressed_bitstream(self) -> bool {
+        matches!(
+            self,
+            Self::H264AnnexB
+                | Self::HevcAnnexB
+                | Self::H264Yuv444Dual
+                | Self::Av1
+                | Self::Vp9
+        )
+    }
+
+    pub const fn efficiency_factor_vs_h264(self) -> f64 {
+        match self {
+            Self::Av1 => 0.62,
+            Self::HevcAnnexB => 0.72,
+            Self::Vp9 => 0.78,
+            Self::H264Yuv444Dual => 1.40,
+            _ => 1.0,
         }
     }
 }

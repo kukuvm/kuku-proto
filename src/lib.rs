@@ -35,7 +35,7 @@ pub use cloud::{
     CloudUserProfileResponse, DEFAULT_OFFICIAL_CLOUD_URL, DEFAULT_REMOTE_CONTROL_CENTER_URL,
     DEFAULT_VM_CONTROL_CENTER_URL, DeviceMeshLease, DeviceTrustMode, EncryptedVaultSyncConflict,
     EncryptedVaultSyncPayload, FeedbackScreenshotUpload,
-    FeedbackSystemDiagnostics, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
+    FeedbackSystemDiagnostics, HEADER_CLIENT_COUNTRY, MIN_SELF_HOSTED_ACCESS_KEY_LEN, MeshDeviceRegistration,
     MeshNodeSummary, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, OfficialRelayNodeCert, OtaArtifactKind,
     PivChallengeRequest, PivChallengeResponse, PivCredentialSummary, PivEnrollFinishRequest,
     PivEnrollFinishResponse, PivEnrollStartRequest, PivEnrollStartResponse, PivRenewRequest,
@@ -1074,6 +1074,51 @@ pub struct LanDiscoveryBeacon {
     pub candidate_addrs: Vec<String>,
 }
 
+/// User-selectable video codec preference negotiated over `SubscribeStream` / `SetStreamQuality`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreferredVideoCodec {
+    #[default]
+    Auto,
+    H264,
+    #[serde(alias = "h265")]
+    Hevc,
+    Av1,
+    Vp9,
+}
+
+impl PreferredVideoCodec {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+            Self::Vp9 => "vp9",
+        }
+    }
+
+    pub const fn to_wire_codec(self) -> Option<VideoFrameCodec> {
+        match self {
+            Self::Auto => None,
+            Self::H264 => Some(VideoFrameCodec::H264AnnexB),
+            Self::Hevc => Some(VideoFrameCodec::HevcAnnexB),
+            Self::Av1 => Some(VideoFrameCodec::Av1),
+            Self::Vp9 => Some(VideoFrameCodec::Vp9),
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "h264" | "avc" => Self::H264,
+            "hevc" | "h265" => Self::Hevc,
+            "av1" => Self::Av1,
+            "vp9" => Self::Vp9,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Dynamic stream quality preset adjusted live over `ch-rpc` without tearing down the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1182,6 +1227,38 @@ pub fn validate_strong_security_pin(raw: &str) -> Result<String, String> {
     Ok(clean.to_owned())
 }
 
+/// Per-host offline local Authenticator TOTP connection verification mode (`docs/32` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HostTotpMode {
+    #[default]
+    Off,
+    TotpOnly,
+    PasswordAndTotp,
+}
+
+impl HostTotpMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::TotpOnly => "totp_only",
+            Self::PasswordAndTotp => "password_and_totp",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn parse_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "totp_only" => Self::TotpOnly,
+            "password_and_totp" => Self::PasswordAndTotp,
+            _ => Self::Off,
+        }
+    }
+}
+
 /// `ch-rpc` request envelope sent from controller to host/agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -1237,12 +1314,18 @@ pub enum KrpRpcRequest {
         /// immediately returns `host_identity_mismatch` before checking PIN or counting brute-force strikes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_host_id: Option<String>,
+        /// Domain-separated channel-bound HMAC proof for per-host local Authenticator TOTP (`docs/32` §4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totp_channel_binding_hex: Option<String>,
     },
     /// Submits a transcript-bound dynamic security code or custom password while `AuthPending` is active.
     SubmitAuth {
         pin_channel_binding_hex: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trust_this_device: Option<bool>,
+        /// Domain-separated channel-bound HMAC proof for per-host local Authenticator TOTP (`docs/32` §4).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totp_channel_binding_hex: Option<String>,
     },
     ListTargets,
     StartTarget {
@@ -1271,6 +1354,9 @@ pub enum KrpRpcRequest {
         /// `Some(1..=15)` = secondary display stream tagged with `VideoFrameHeader.source_id = slot`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stream_slot: Option<u16>,
+        /// Optional preferred video codec (`Auto` / `H264` / `Hevc` / `Av1` / `Vp9`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_codec: Option<PreferredVideoCodec>,
     },
     UnsubscribeStream,
     UnsubscribeStreamSlot {
@@ -1425,6 +1511,9 @@ pub enum KrpRpcRequest {
         /// full clarity & FPS frontier).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data_saver: Option<bool>,
+        /// Optional preferred video codec (`Auto` / `H264` / `Hevc` / `Av1` / `Vp9`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preferred_codec: Option<PreferredVideoCodec>,
     },
     /// Dispatches an OS-level shortcut combo (e.g. `alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`).
     SendKeyCombo {
@@ -1904,6 +1993,8 @@ pub enum KrpRpcMessage {
         timeout_secs: u16,
         credential_accepted: bool,
         manual_approval_active: bool,
+        #[serde(default)]
+        host_totp_mode: HostTotpMode,
     },
     TargetsSnapshot {
         targets: Vec<RemoteTargetSummary>,
@@ -2953,10 +3044,14 @@ mod tests {
         .unwrap();
         match legacy_sq {
             KrpRpcRequest::SetStreamQuality {
-                yuv444, data_saver, ..
+                yuv444,
+                data_saver,
+                preferred_codec,
+                ..
             } => {
                 assert_eq!(yuv444, None);
                 assert_eq!(data_saver, None);
+                assert_eq!(preferred_codec, None);
             }
             other => panic!("expected SetStreamQuality, got {other:?}"),
         }
@@ -2969,16 +3064,22 @@ mod tests {
             dynamic_fps: None,
             yuv444: Some(true),
             data_saver: Some(true),
+            preferred_codec: Some(PreferredVideoCodec::Av1),
         };
         let yuv_sq_json = serde_json::to_string(&yuv_sq).unwrap();
         assert!(yuv_sq_json.contains("\"yuv444\":true"));
         assert!(yuv_sq_json.contains("\"data_saver\":true"));
+        assert!(yuv_sq_json.contains("\"preferred_codec\":\"av1\""));
         match serde_json::from_str::<KrpRpcRequest>(&yuv_sq_json).unwrap() {
             KrpRpcRequest::SetStreamQuality {
-                yuv444, data_saver, ..
+                yuv444,
+                data_saver,
+                preferred_codec,
+                ..
             } => {
                 assert_eq!(yuv444, Some(true));
                 assert_eq!(data_saver, Some(true));
+                assert_eq!(preferred_codec, Some(PreferredVideoCodec::Av1));
             }
             other => panic!("expected SetStreamQuality, got {other:?}"),
         }
@@ -3005,11 +3106,13 @@ mod tests {
                 max_fps,
                 accepted_codecs,
                 stream_slot,
+                preferred_codec,
             } => {
                 assert_eq!(target_id, "display-0");
                 assert_eq!(max_fps, 60);
                 assert!(accepted_codecs.is_empty());
                 assert_eq!(stream_slot, None);
+                assert_eq!(preferred_codec, None);
             }
             other => panic!("expected SubscribeStream, got {other:?}"),
         }
@@ -3019,32 +3122,80 @@ mod tests {
             max_fps: 60,
             accepted_codecs: Vec::new(),
             stream_slot: None,
+            preferred_codec: None,
         })
         .unwrap();
         assert!(
             !primary_sub_json.contains("stream_slot"),
             "None stream_slot must be omitted on wire for legacy host compatibility"
         );
+        assert!(
+            !primary_sub_json.contains("preferred_codec"),
+            "None preferred_codec must be omitted on wire for legacy host compatibility"
+        );
 
         let slot_sub = KrpRpcRequest::SubscribeStream {
             target_id: "display-1".into(),
             max_fps: 120,
-            accepted_codecs: vec![VideoFrameCodec::H264AnnexB],
+            accepted_codecs: vec![VideoFrameCodec::Av1, VideoFrameCodec::Vp9, VideoFrameCodec::H264AnnexB],
             stream_slot: Some(2),
+            preferred_codec: Some(PreferredVideoCodec::Hevc),
         };
         let slot_sub_json = serde_json::to_string(&slot_sub).unwrap();
         assert!(slot_sub_json.contains("\"stream_slot\":2"));
+        assert!(slot_sub_json.contains("\"preferred_codec\":\"hevc\""));
+        assert!(slot_sub_json.contains("\"Av1\""));
+        assert!(slot_sub_json.contains("\"Vp9\""));
         match serde_json::from_str::<KrpRpcRequest>(&slot_sub_json).unwrap() {
             KrpRpcRequest::SubscribeStream {
                 target_id,
                 stream_slot,
+                preferred_codec,
+                accepted_codecs,
                 ..
             } => {
                 assert_eq!(target_id, "display-1");
                 assert_eq!(stream_slot, Some(2));
+                assert_eq!(preferred_codec, Some(PreferredVideoCodec::Hevc));
+                assert!(accepted_codecs.contains(&VideoFrameCodec::Av1));
+                assert!(accepted_codecs.contains(&VideoFrameCodec::Vp9));
             }
             other => panic!("expected SubscribeStream, got {other:?}"),
         }
+        assert_eq!(VideoFrameCodec::from_u8(9), Some(VideoFrameCodec::Av1));
+        assert_eq!(VideoFrameCodec::from_u8(10), Some(VideoFrameCodec::Vp9));
+        let av1_hdr = VideoFrameHeader {
+            codec: VideoFrameCodec::Av1,
+            keyframe: true,
+            yuv444: false,
+            source_id: 0,
+            rotation_deg: 0,
+            width: 1920,
+            height: 1080,
+            seq: 7,
+            payload_len: 3,
+        };
+        let encoded_av1 = av1_hdr.encode_with_payload(&[0x12, 0x00, 0x0a]);
+        let (dec_av1, body_av1) = VideoFrameHeader::decode_packet(&encoded_av1).unwrap();
+        assert_eq!(dec_av1.codec, VideoFrameCodec::Av1);
+        assert_eq!(body_av1, &[0x12, 0x00, 0x0a]);
+        let vp9_hdr = VideoFrameHeader {
+            codec: VideoFrameCodec::Vp9,
+            keyframe: false,
+            yuv444: false,
+            source_id: 0,
+            rotation_deg: 0,
+            width: 1920,
+            height: 1080,
+            seq: 8,
+            payload_len: 2,
+        };
+        let encoded_vp9 = vp9_hdr.encode_with_payload(&[0x82, 0x49]);
+        let (dec_vp9, body_vp9) = VideoFrameHeader::decode_packet(&encoded_vp9).unwrap();
+        assert_eq!(dec_vp9.codec, VideoFrameCodec::Vp9);
+        assert_eq!(body_vp9, &[0x82, 0x49]);
+        let alias_pref: PreferredVideoCodec = serde_json::from_str("\"h265\"").unwrap();
+        assert_eq!(alias_pref, PreferredVideoCodec::Hevc);
 
         let unsub_slot = KrpRpcRequest::UnsubscribeStreamSlot { stream_slot: 2 };
         let unsub_json = serde_json::to_string(&unsub_slot).unwrap();
@@ -3530,6 +3681,74 @@ mod tests {
                 ref target_id,
                 include_files: Some(true)
             } if target_id == "display-0"
+        ));
+    }
+
+    #[test]
+    fn host_totp_wire_fields_backward_compatible() {
+        assert_eq!(HostTotpMode::default(), HostTotpMode::Off);
+        assert_eq!(serde_json::to_string(&HostTotpMode::Off).unwrap(), "\"off\"");
+        assert_eq!(
+            serde_json::to_string(&HostTotpMode::TotpOnly).unwrap(),
+            "\"totp_only\""
+        );
+        assert_eq!(
+            serde_json::to_string(&HostTotpMode::PasswordAndTotp).unwrap(),
+            "\"password_and_totp\""
+        );
+
+        let legacy_hello = serde_json::json!({
+            "method": "hello",
+            "params": {
+                "client_id": "ctrl-1",
+                "client_name": "Mac",
+                "client_platform": "macos",
+                "security_pin": null,
+                "account_token": null
+            }
+        });
+        let parsed_hello: KrpRpcRequest = serde_json::from_value(legacy_hello).unwrap();
+        assert!(matches!(
+            parsed_hello,
+            KrpRpcRequest::Hello {
+                totp_channel_binding_hex: None,
+                ..
+            }
+        ));
+
+        let legacy_submit = serde_json::json!({
+            "method": "submit_auth",
+            "params": {
+                "pin_channel_binding_hex": "deadbeef"
+            }
+        });
+        let parsed_submit: KrpRpcRequest = serde_json::from_value(legacy_submit).unwrap();
+        assert!(matches!(
+            parsed_submit,
+            KrpRpcRequest::SubmitAuth {
+                totp_channel_binding_hex: None,
+                ..
+            }
+        ));
+
+        let legacy_pending = serde_json::json!({
+            "event": "auth_pending",
+            "data": {
+                "host_id": "h1",
+                "host_name": "Host",
+                "request_id": "r1",
+                "timeout_secs": 30,
+                "credential_accepted": true,
+                "manual_approval_active": false
+            }
+        });
+        let parsed_pending: KrpRpcMessage = serde_json::from_value(legacy_pending).unwrap();
+        assert!(matches!(
+            parsed_pending,
+            KrpRpcMessage::AuthPending {
+                host_totp_mode: HostTotpMode::Off,
+                ..
+            }
         ));
     }
 }

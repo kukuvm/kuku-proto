@@ -28,6 +28,10 @@ pub const CLOUD_DEFAULT_HTTP_PORT: u16 = 17680;
 pub const DEFAULT_OFFICIAL_CLOUD_URL: &str = "https://api.kukuvm.com";
 pub const DEFAULT_REMOTE_CONTROL_CENTER_URL: &str = "https://control-remote.kukuvm.com";
 pub const DEFAULT_VM_CONTROL_CENTER_URL: &str = "https://control.kukuvm.com";
+
+/// Neutral HTTP response header carrying the cloud-observed ISO 3166-1 alpha-2 client
+/// country code (e.g. `"CN"`, `"US"`) on dynamic auth/mesh/network-profile responses.
+pub const HEADER_CLIENT_COUNTRY: &str = "x-kuku-client-country";
 /// Air-gapped offline Ed25519 verifying key (`~/.kukuvm/signing/kuku-offline-ota-ed25519.pem`)
 /// for official `KuKu` Client Split OTA (`UI OTA` & Desktop `Core OTA`) and root control-plane
 /// endpoint migration (`SignedCloudEndpointDirective`).
@@ -2492,6 +2496,8 @@ pub enum SignalEnvelope {
         avatar: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_prefs_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_country_code: Option<String>,
     },
     Heartbeat {
         device_id: String,
