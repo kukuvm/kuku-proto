@@ -112,14 +112,17 @@ pub use session_pop::{
 };
 pub use url::{RemoteAppLaunchUri, is_safe_package_name, normalize_orientation, percent_decode, percent_encode};
 pub use wire::{
-    AUDIO_CODEC_IMA_ADPCM_STEREO, AUDIO_CODEC_PCM16_LE, AUDIO_HEADER_LEN, AudioFrameHeader,
+    AUDIO_CODEC_IMA_ADPCM_MONO, AUDIO_CODEC_IMA_ADPCM_STEREO, AUDIO_CODEC_OPUS_MONO,
+    AUDIO_CODEC_PCM16_LE, AUDIO_HEADER_LEN, AUDIO_UPLINK_FLAG_DTX, AUDIO_UPLINK_FLAG_PTT,
+    AUDIO_UPLINK_HEADER_LEN, AudioFrameHeader, AudioUplinkHeader,
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
     DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EXT_ENVELOPE_HEADER_LEN,
     EXT_PACKET_FLAG_MUST_UNDERSTAND, HID_LOCK_FLAG_CAPS_ON, HID_LOCK_FLAG_CAPS_SYNC,
-    HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC, INPUT_ACK_LEN, ImaAdpcmStereoEncoder,
+    HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC, INPUT_ACK_LEN, ImaAdpcmMonoEncoder,
+    ImaAdpcmStereoEncoder,
     InputAckPacket, InputAckStatus, KrpBinaryExtPacket, KrpInputPacket,
     MAX_EXT_ENVELOPE_PAYLOAD, MAX_TERM_DATA_CHUNK, MAX_TUNNEL_DATA_CHUNK, NavActionCode,
-    OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC, OP_EXT_ENVELOPE, OP_INPUT_ACK,
+    OP_AUDIO_FRAME, OP_AUDIO_UPLINK_FRAME, OP_CURSOR_SHAPE_SYNC, OP_EXT_ENVELOPE, OP_INPUT_ACK,
     OP_INPUT_GAMEPAD, OP_INPUT_HID_KEY, OP_INPUT_MULTITOUCH, OP_INPUT_NAV_ACTION,
     OP_INPUT_POINTER_MOUSE, OP_INPUT_RELEASE_ALL, OP_INPUT_TARGET_BIND, OP_INPUT_TEXT_COMMIT,
     OP_INPUT_TRACKPAD_GESTURE, OP_INPUT_WHEEL_SCROLL,
@@ -138,7 +141,7 @@ pub use wire::{
     VideoFrameAck, VideoFrameCodec, VideoFrameHeader, WHEEL_MOMENTUM_BEGIN,
     WHEEL_MOMENTUM_CONTINUE, WHEEL_MOMENTUM_END, WHEEL_MOMENTUM_NONE, WHEEL_PHASE_BEGAN,
     WHEEL_PHASE_CANCELLED, WHEEL_PHASE_CHANGED, WHEEL_PHASE_ENDED, WHEEL_PHASE_MAY_BEGIN,
-    WHEEL_PHASE_NONE, decode_audio_frame_to_interleaved_i16,
+    WHEEL_PHASE_NONE, decode_audio_frame_to_interleaved_i16, decode_audio_uplink_frame_to_mono_i16,
     decode_term_data, decode_tunnel_data, encode_term_data, encode_tunnel_data,
     pack_wheel_phase_flags, unpack_wheel_phase_flags,
 };
@@ -357,6 +360,15 @@ pub enum StreamSourceId {
     Unknown,
 }
 
+/// Controller microphone uplink transmission mode (`docs/29` §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MicUplinkMode {
+    #[default]
+    Continuous,
+    PushToTalk,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaCapabilities {
     #[serde(default, deserialize_with = "crate::ext::deserialize_lossy_vec")]
@@ -364,6 +376,15 @@ pub struct MediaCapabilities {
     pub supports_yuv444: bool,
     pub supports_audio_capture: bool,
     pub max_refresh_rate: u32,
+    /// Whether this host has a ready virtual microphone injection backend (`docs/29` §3.1).
+    #[serde(default)]
+    pub supports_mic_uplink: bool,
+    /// Supported uplink voice codecs (e.g. `["opus", "ima_adpcm_mono"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mic_uplink_codecs: Vec<String>,
+    /// Supported uplink mono sample rates in Hz (standard `[48000, 16000]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mic_sample_rates: Vec<u32>,
     #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
     pub ext: KrpExtBag,
 }
@@ -637,6 +658,9 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 144),
+                supports_mic_uplink: false,
+                mic_uplink_codecs: Vec::new(),
+                mic_sample_rates: Vec::new(),
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -698,6 +722,9 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 120),
+                supports_mic_uplink: false,
+                mic_uplink_codecs: Vec::new(),
+                mic_sample_rates: Vec::new(),
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -756,6 +783,9 @@ impl TargetCapabilities {
                     RemoteNodeKind::MacOsDesktop | RemoteNodeKind::WindowsDesktop
                 ),
                 max_refresh_rate: if max_hz == 0 { 0 } else { max_hz.clamp(30, 144) },
+                supports_mic_uplink: false,
+                mic_uplink_codecs: Vec::new(),
+                mic_sample_rates: Vec::new(),
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -827,6 +857,9 @@ impl TargetCapabilities {
                 supports_yuv444: true,
                 supports_audio_capture: false,
                 max_refresh_rate: 0,
+                supports_mic_uplink: false,
+                mic_uplink_codecs: Vec::new(),
+                mic_sample_rates: Vec::new(),
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -888,6 +921,9 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 120),
+                supports_mic_uplink: false,
+                mic_uplink_codecs: Vec::new(),
+                mic_sample_rates: Vec::new(),
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -934,6 +970,9 @@ impl TargetCapabilities {
                 supports_yuv444: false,
                 supports_audio_capture: true,
                 max_refresh_rate: max_hz.clamp(30, 120),
+                supports_mic_uplink: false,
+                mic_uplink_codecs: Vec::new(),
+                mic_sample_rates: Vec::new(),
                 ext: KrpExtBag::new(),
             },
             input: InputCapabilities {
@@ -1411,6 +1450,14 @@ pub enum KrpRpcRequest {
     SetCursorCapture {
         target_id: String,
         capture_cursor: bool,
+    },
+    /// Toggles controller microphone uplink injection into the host's virtual microphone (`docs/29`).
+    SetMicUplink {
+        target_id: String,
+        enabled: bool,
+        sample_rate_hz: u32,
+        channels: u8,
+        mode: MicUplinkMode,
     },
     /// Hides or shows the physical mouse cursor on the controlled desktop host monitor(s) without
     /// disabling virtual cursor shape sync back to the remote controller.
@@ -2097,6 +2144,14 @@ pub enum KrpRpcMessage {
         preferred_endpoints: Vec<String>,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         monitor_id: String,
+    },
+    /// Real-time notification reflecting the host's actual virtual microphone injection state (`docs/29`).
+    MicUplinkStateChanged {
+        target_id: String,
+        active: bool,
+        muted_by_host: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Reply to [`KrpRpcRequest::ResolveDropTarget`] describing the folder/window under the drop point.
     DropTargetResolved {
@@ -2793,6 +2848,70 @@ mod tests {
         assert!(serde_json::to_string(&drag_req)
             .unwrap()
             .contains("inspect_active_file_drag"));
+    }
+
+    #[test]
+    fn mic_uplink_capabilities_rpc_and_state_event_roundtrip_backward_compat() {
+        let legacy_media: MediaCapabilities = serde_json::from_value(serde_json::json!({
+            "codecs": ["h264_annex_b"],
+            "supports_yuv444": false,
+            "supports_audio_capture": true,
+            "max_refresh_rate": 60
+        }))
+        .unwrap();
+        assert!(!legacy_media.supports_mic_uplink);
+        assert!(legacy_media.mic_uplink_codecs.is_empty());
+        assert!(legacy_media.mic_sample_rates.is_empty());
+
+        let req = KrpRpcRequest::SetMicUplink {
+            target_id: "display-0".into(),
+            enabled: true,
+            sample_rate_hz: 48_000,
+            channels: 1,
+            mode: MicUplinkMode::PushToTalk,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert!(req_json.contains("set_mic_uplink"));
+        assert!(req_json.contains("push_to_talk"));
+        match serde_json::from_str::<KrpRpcRequest>(&req_json).unwrap() {
+            KrpRpcRequest::SetMicUplink {
+                target_id,
+                enabled,
+                sample_rate_hz,
+                channels,
+                mode,
+            } => {
+                assert_eq!(target_id, "display-0");
+                assert!(enabled);
+                assert_eq!(sample_rate_hz, 48_000);
+                assert_eq!(channels, 1);
+                assert_eq!(mode, MicUplinkMode::PushToTalk);
+            }
+            other => panic!("expected SetMicUplink, got {other:?}"),
+        }
+
+        let ev = KrpRpcMessage::MicUplinkStateChanged {
+            target_id: "display-0".into(),
+            active: false,
+            muted_by_host: true,
+            reason: Some("privacy_shield".into()),
+        };
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(ev_json.contains("mic_uplink_state_changed"));
+        match serde_json::from_str::<KrpRpcMessage>(&ev_json).unwrap() {
+            KrpRpcMessage::MicUplinkStateChanged {
+                target_id,
+                active,
+                muted_by_host,
+                reason,
+            } => {
+                assert_eq!(target_id, "display-0");
+                assert!(!active);
+                assert!(muted_by_host);
+                assert_eq!(reason.as_deref(), Some("privacy_shield"));
+            }
+            other => panic!("expected MicUplinkStateChanged, got {other:?}"),
+        }
     }
 
     #[test]

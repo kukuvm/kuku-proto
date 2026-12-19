@@ -2923,3 +2923,117 @@ mod self_hosted_relay_schema_tests {
         }
     }
 }
+
+// ==================== Authenticator TOTP 2FA DTOs (Issue #39 / docs/30) ====================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MfaChallengeResponse {
+    pub mfa_required: bool,
+    pub mfa_methods: Vec<String>,
+    pub mfa_challenge_token: String,
+    pub expires_in_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_email_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CloudLoginOrMfaResponse {
+    MfaRequired(MfaChallengeResponse),
+    Authenticated(Box<CloudLoginResponse>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpStatusResponse {
+    pub totp_enabled: bool,
+    #[serde(default)]
+    pub pending_setup: bool,
+    #[serde(default)]
+    pub recovery_codes_remaining: usize,
+    #[serde(default)]
+    pub piv_key_count: usize,
+    #[serde(default)]
+    pub require_totp_even_with_piv: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TotpSetupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piv_step_up_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpSetupResponse {
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+    #[serde(default)]
+    pub algorithm: String,
+    #[serde(default)]
+    pub digits: u8,
+    #[serde(default)]
+    pub period: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpConfirmRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpConfirmResponse {
+    pub totp_enabled: bool,
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TotpVerifyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa_challenge_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpStepUpVerifyResponse {
+    pub verified: bool,
+    pub method: String,
+    pub step_up_token: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TotpDisableRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piv_step_up_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpRegenerateRecoveryRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpRecoveryCodesResponse {
+    pub recovery_codes: Vec<String>,
+    pub recovery_codes_remaining: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpPolicyRequest {
+    pub require_totp_even_with_piv: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpPolicyResponse {
+    pub require_totp_even_with_piv: bool,
+}

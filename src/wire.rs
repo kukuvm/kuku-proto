@@ -40,6 +40,8 @@ pub const OP_VIDEO_ACK: u8 = 0x11;
 pub const OP_QOS_TELEMETRY: u8 = 0x12;
 /// Downstream dedicated low-latency virtual audio packet (`ch-audio` / `UDP_PKT_AUDIO_FRAME`).
 pub const OP_AUDIO_FRAME: u8 = 0x13;
+/// Upstream controller microphone audio packet (`docs/29`, mandatory Full AEAD `0x7F` / `b"KU"`).
+pub const OP_AUDIO_UPLINK_FRAME: u8 = 0x14;
 /// Bidirectional raw PTY byte stream packet (`docs/11` §5.2).
 pub const OP_TERM_DATA: u8 = 0x20;
 /// Upstream terminal window resize (`TIOCSWINSZ` / `ResizePseudoConsole`) packet (`docs/11` §5.2).
@@ -77,6 +79,7 @@ pub const VIDEO_ACK_FLAG_FEC_RECOVERED: u8 = 0x04;
 
 pub const VIDEO_HEADER_LEN: usize = 24;
 pub const AUDIO_HEADER_LEN: usize = 16;
+pub const AUDIO_UPLINK_HEADER_LEN: usize = 16;
 pub const VIDEO_ACK_LEN: usize = 8;
 pub const VIDEO_ACK_EXT_LEN: usize = 12;
 pub const QOS_TELEMETRY_LEN: usize = 12;
@@ -1605,10 +1608,150 @@ mod telemetry_tests {
             / (pcm.len() as f64);
         assert!(mse.sqrt() < 950.0, "IMA-ADPCM stereo RMSE too high: {}", mse.sqrt());
     }
+
+    #[test]
+    fn ima_adpcm_mono_uplink_roundtrip_dtx_and_header_validation() {
+        let mut enc = ImaAdpcmMonoEncoder::new(16_000);
+        let silence = vec![0i16; 320];
+        let c1 = enc.encode_frame(&silence).expect("first comfort frame");
+        let h1 = AudioUplinkHeader::decode(&c1).expect("decode comfort hdr");
+        assert_ne!(h1.flags & AUDIO_UPLINK_FLAG_DTX, 0);
+        assert!(enc.encode_frame(&silence).is_some());
+        assert!(enc.encode_frame(&silence).is_none(), "DTX must suppress sustained silence");
+
+        // Low-level noise below silence threshold also stays gated
+        let noise = vec![12i16; 320];
+        assert!(enc.encode_frame(&noise).is_none());
+
+        // 440Hz mono speech test wave (20ms @ 16kHz = 320 samples).
+        // Warm up 1 frame so the ADPCM step adapts from cold start (idx=0).
+        let mut pcm = Vec::with_capacity(320);
+        for i in 0..320 {
+            let t = i as f32 / 16_000.0;
+            pcm.push(((t * 440.0 * core::f32::consts::TAU).sin() * 14_000.0) as i16);
+        }
+        let _warmup = enc
+            .encode_frame_with_flags(&pcm, AUDIO_UPLINK_FLAG_PTT)
+            .expect("warmup voiced frame must encode");
+        let pkt = enc
+            .encode_frame_with_flags(&pcm, AUDIO_UPLINK_FLAG_PTT)
+            .expect("voiced frame must encode");
+        assert_eq!(pkt[0], OP_AUDIO_UPLINK_FRAME);
+        assert_eq!(pkt.len(), AUDIO_UPLINK_HEADER_LEN + 4 + 160);
+
+        let (hdr, decoded) =
+            decode_audio_uplink_frame_to_mono_i16(&pkt).expect("decode mono uplink");
+        assert_eq!(hdr.codec, AUDIO_CODEC_IMA_ADPCM_MONO);
+        assert_eq!(hdr.channels, 1);
+        assert_eq!(hdr.sample_rate_hz, 16_000);
+        assert_eq!(hdr.samples_per_channel, 320);
+        assert_ne!(hdr.flags & AUDIO_UPLINK_FLAG_PTT, 0);
+        assert_eq!(hdr.flags & AUDIO_UPLINK_FLAG_DTX, 0);
+        assert_eq!(decoded.len(), pcm.len());
+
+        let mse: f64 = pcm
+            .iter()
+            .zip(decoded.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (pcm.len() as f64);
+        assert!(mse.sqrt() < 950.0, "IMA-ADPCM mono RMSE too high: {}", mse.sqrt());
+
+        // Stereo channel count must be rejected for uplink frames
+        let mut bad = pkt.clone();
+        bad[2] = 2;
+        assert!(AudioUplinkHeader::decode(&bad).is_err());
+    }
 }
 
 pub const AUDIO_CODEC_PCM16_LE: u8 = 0;
 pub const AUDIO_CODEC_IMA_ADPCM_STEREO: u8 = 1;
+/// Opus mono voice frame (48 kHz / 16 kHz, 20 ms, DTX + in-band FEC, `docs/29` §3.3).
+pub const AUDIO_CODEC_OPUS_MONO: u8 = 2;
+/// Pure-Rust mono IMA-ADPCM fallback voice codec (zero C/cmake dependency).
+pub const AUDIO_CODEC_IMA_ADPCM_MONO: u8 = 3;
+
+/// Flag bit in [`AudioUplinkHeader::flags`] marking a DTX / comfort-silence frame.
+pub const AUDIO_UPLINK_FLAG_DTX: u8 = 0x01;
+/// Flag bit in [`AudioUplinkHeader::flags`] indicating push-to-talk is actively held.
+pub const AUDIO_UPLINK_FLAG_PTT: u8 = 0x02;
+
+/// Compact 16-byte header for upstream controller microphone packets (`OP_AUDIO_UPLINK_FRAME = 0x14`).
+/// Matches [`AudioFrameHeader`] byte layout so audio paths share uniform framing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioUplinkHeader {
+    pub codec: u8,
+    pub channels: u8,
+    pub flags: u8,
+    pub sample_rate_hz: u32,
+    pub seq: u32,
+    pub samples_per_channel: u16,
+    pub payload_len: u16,
+}
+
+impl AudioUplinkHeader {
+    pub fn encode(&self) -> [u8; AUDIO_UPLINK_HEADER_LEN] {
+        let mut out = [0u8; AUDIO_UPLINK_HEADER_LEN];
+        out[0] = OP_AUDIO_UPLINK_FRAME;
+        out[1] = self.codec;
+        out[2] = self.channels;
+        out[3] = self.flags;
+        out[4..8].copy_from_slice(&self.sample_rate_hz.to_le_bytes());
+        out[8..12].copy_from_slice(&self.seq.to_le_bytes());
+        out[12..14].copy_from_slice(&self.samples_per_channel.to_le_bytes());
+        out[14..16].copy_from_slice(&self.payload_len.to_le_bytes());
+        out
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, KrpError> {
+        if buf.len() < AUDIO_UPLINK_HEADER_LEN || buf[0] != OP_AUDIO_UPLINK_FRAME {
+            return Err(KrpError::InvalidWirePacket(
+                "invalid OP_AUDIO_UPLINK_FRAME header".into(),
+            ));
+        }
+        let channels = buf[2];
+        if channels != 1 {
+            return Err(KrpError::InvalidWirePacket(format!(
+                "OP_AUDIO_UPLINK_FRAME requires mono (channels=1), got {channels}"
+            )));
+        }
+        let samples_per_channel = u16::from_le_bytes([buf[12], buf[13]]);
+        if !(1..=2880).contains(&samples_per_channel) {
+            return Err(KrpError::InvalidWirePacket(format!(
+                "OP_AUDIO_UPLINK_FRAME invalid samples_per_channel={samples_per_channel} (expected 1..=2880)"
+            )));
+        }
+        let sample_rate_hz = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        if !matches!(sample_rate_hz, 8_000 | 12_000 | 16_000 | 24_000 | 48_000) {
+            return Err(KrpError::InvalidWirePacket(format!(
+                "OP_AUDIO_UPLINK_FRAME unsupported sample_rate_hz={sample_rate_hz}"
+            )));
+        }
+        let payload_len = u16::from_le_bytes([buf[14], buf[15]]);
+        if usize::from(payload_len) > 4096 {
+            return Err(KrpError::InvalidWirePacket(format!(
+                "OP_AUDIO_UPLINK_FRAME payload_len={payload_len} exceeds 4096"
+            )));
+        }
+        if buf.len() < AUDIO_UPLINK_HEADER_LEN + usize::from(payload_len) {
+            return Err(KrpError::InvalidWirePacket(
+                "truncated OP_AUDIO_UPLINK_FRAME payload".into(),
+            ));
+        }
+        Ok(Self {
+            codec: buf[1],
+            channels,
+            flags: buf[3],
+            sample_rate_hz,
+            seq: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            samples_per_channel,
+            payload_len,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioFrameHeader {
@@ -1838,6 +1981,158 @@ pub fn decode_audio_frame_to_interleaved_i16(
         }
         other => Err(KrpError::InvalidWirePacket(format!(
             "unsupported audio codec {other}"
+        ))),
+    }
+}
+
+/// Pure-Rust mono IMA-ADPCM encoder with digital silence gate (DTX) for controller microphone uplink.
+///
+/// Each 20ms frame at 16kHz (320 samples) encodes to `16 + 4 + 160 = 180` bytes (~72 kbps),
+/// and at 48kHz (960 samples) encodes to `16 + 4 + 480 = 500` bytes (~200 kbps), with self-healing
+/// per-packet predictor headers so lost packets never cause permanent DC offset drift.
+/// Pure digital silence returns `None` after 2 trailing comfort frames (0 KB/s idle uplink).
+#[derive(Debug, Clone)]
+pub struct ImaAdpcmMonoEncoder {
+    sample_rate_hz: u32,
+    seq: u32,
+    pred: i32,
+    idx: i32,
+    silent_tail_left: u8,
+    silence_peak_threshold: i32,
+}
+
+impl ImaAdpcmMonoEncoder {
+    pub fn new(sample_rate_hz: u32) -> Self {
+        Self {
+            sample_rate_hz: sample_rate_hz.clamp(8_000, 48_000),
+            seq: 0,
+            pred: 0,
+            idx: 0,
+            silent_tail_left: 2,
+            silence_peak_threshold: 48,
+        }
+    }
+
+    pub fn sample_rate_hz(&self) -> u32 {
+        self.sample_rate_hz
+    }
+
+    /// Resets predictor & silence-gate state (call immediately upon mute or PTT release).
+    pub fn reset(&mut self) {
+        self.pred = 0;
+        self.idx = 0;
+        self.silent_tail_left = 2;
+    }
+
+    /// Encodes a mono `i16` PCM frame (`1..=4096` samples) into an `OP_AUDIO_UPLINK_FRAME` packet.
+    /// Returns `None` when muted by the digital silence gate (DTX).
+    pub fn encode_frame(&mut self, mono_pcm: &[i16]) -> Option<Vec<u8>> {
+        self.encode_frame_with_flags(mono_pcm, 0)
+    }
+
+    /// Same as [`Self::encode_frame`], attaching caller flags (e.g. [`AUDIO_UPLINK_FLAG_PTT`]).
+    pub fn encode_frame_with_flags(&mut self, mono_pcm: &[i16], extra_flags: u8) -> Option<Vec<u8>> {
+        let frames = mono_pcm.len();
+        if frames == 0 || frames > 4096 {
+            return None;
+        }
+        let peak = mono_pcm
+            .iter()
+            .fold(0i32, |acc, &s| acc.max(i32::from(s).abs()));
+        let is_silent = peak <= self.silence_peak_threshold;
+        let mut flags = extra_flags & !AUDIO_UPLINK_FLAG_DTX;
+        if is_silent {
+            if self.silent_tail_left == 0 {
+                self.pred = 0;
+                self.idx = 0;
+                return None;
+            }
+            self.silent_tail_left -= 1;
+            flags |= AUDIO_UPLINK_FLAG_DTX;
+        } else {
+            self.silent_tail_left = 2;
+        }
+
+        self.seq = self.seq.wrapping_add(1);
+        if self.seq == 0 {
+            self.seq = 1;
+        }
+        let nibble_bytes = frames.div_ceil(2);
+        let payload_len = (4 + nibble_bytes) as u16;
+        let hdr = AudioUplinkHeader {
+            codec: AUDIO_CODEC_IMA_ADPCM_MONO,
+            channels: 1,
+            flags,
+            sample_rate_hz: self.sample_rate_hz,
+            seq: self.seq,
+            samples_per_channel: frames as u16,
+            payload_len,
+        };
+        let mut out = Vec::with_capacity(AUDIO_UPLINK_HEADER_LEN + 4 + nibble_bytes);
+        out.extend_from_slice(&hdr.encode());
+        out.extend_from_slice(&(self.pred as i16).to_le_bytes());
+        out.push(self.idx as u8);
+        out.push(0);
+
+        let mut i = 0usize;
+        while i < frames {
+            let n0 = ima_encode_nibble(mono_pcm[i], &mut self.pred, &mut self.idx);
+            let n1 = if i + 1 < frames {
+                ima_encode_nibble(mono_pcm[i + 1], &mut self.pred, &mut self.idx)
+            } else {
+                0
+            };
+            out.push((n0 & 0x0f) | ((n1 & 0x0f) << 4));
+            i += 2;
+        }
+        Some(out)
+    }
+}
+
+/// Decodes a pure-Rust `OP_AUDIO_UPLINK_FRAME` (`AUDIO_CODEC_IMA_ADPCM_MONO` or `AUDIO_CODEC_PCM16_LE`)
+/// into mono `i16` PCM samples. Returns `Err` for `AUDIO_CODEC_OPUS_MONO` (handled by host `libopus`).
+pub fn decode_audio_uplink_frame_to_mono_i16(
+    buf: &[u8],
+) -> Result<(AudioUplinkHeader, Vec<i16>), KrpError> {
+    let hdr = AudioUplinkHeader::decode(buf)?;
+    let frames = usize::from(hdr.samples_per_channel);
+    let payload = &buf[AUDIO_UPLINK_HEADER_LEN..AUDIO_UPLINK_HEADER_LEN + usize::from(hdr.payload_len)];
+    match hdr.codec {
+        AUDIO_CODEC_IMA_ADPCM_MONO => {
+            let nibble_bytes = frames.div_ceil(2);
+            if payload.len() < 4 + nibble_bytes {
+                return Err(KrpError::InvalidWirePacket(
+                    "short mono IMA-ADPCM uplink payload".into(),
+                ));
+            }
+            let mut pred = i32::from(i16::from_le_bytes([payload[0], payload[1]]));
+            let mut idx = i32::from(payload[2]).clamp(0, 88);
+            let mut out = Vec::with_capacity(frames);
+            for &b in &payload[4..4 + nibble_bytes] {
+                if out.len() < frames {
+                    out.push(ima_decode_nibble(b & 0x0f, &mut pred, &mut idx));
+                }
+                if out.len() < frames {
+                    out.push(ima_decode_nibble((b >> 4) & 0x0f, &mut pred, &mut idx));
+                }
+            }
+            Ok((hdr, out))
+        }
+        AUDIO_CODEC_PCM16_LE => {
+            let need = frames * 2;
+            if payload.len() < need {
+                return Err(KrpError::InvalidWirePacket(
+                    "short mono PCM16 uplink payload".into(),
+                ));
+            }
+            let mut out = Vec::with_capacity(frames);
+            for &pair in payload[..need].as_chunks::<2>().0 {
+                out.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            Ok((hdr, out))
+        }
+        other => Err(KrpError::InvalidWirePacket(format!(
+            "unsupported mono uplink audio codec {other}"
         ))),
     }
 }
