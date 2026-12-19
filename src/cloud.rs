@@ -1496,7 +1496,7 @@ pub struct FeedbackSystemDiagnostics {
 pub struct CloudFeedbackSubmitRequest {
     /// `"kuku-remote"` | `"kukuvm"`
     pub product: String,
-    /// `"bug"` | `"connection"` | `"performance"` | `"feature"` | `"other"`
+    /// `"bug"` | `"connection"` | `"performance"` | `"kuku_gfx"` | `"feature"` | `"account"` | `"other"`
     #[serde(default)]
     pub category: String,
     #[serde(default)]
