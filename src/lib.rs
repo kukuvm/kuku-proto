@@ -117,7 +117,7 @@ pub use wire::{
     AUDIO_UPLINK_HEADER_LEN, AudioFrameHeader, AudioUplinkHeader,
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
     DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EXT_ENVELOPE_HEADER_LEN,
-    EXT_ID_GFX_CURSOR_BITMAP_V1, EXT_ID_GFX_TILE_PATCH_BATCH_V1,
+    EXT_ID_GFX_CURSOR_BITMAP_V1, EXT_ID_GFX_TILE_PATCH_BATCH_V1, EXT_ID_GFX_TILE_PATCH_BATCH_V2,
     EXT_PACKET_FLAG_MUST_UNDERSTAND, GfxCursorBitmapPacket, HID_LOCK_FLAG_CAPS_ON,
     HID_LOCK_FLAG_CAPS_SYNC, HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC,
     HYBRID_COLOR_FLAG_FULL_RANGE, HYBRID_COLOR_SPACE_BT601, HYBRID_COLOR_SPACE_BT709,
@@ -135,12 +135,14 @@ pub use wire::{
     OP_TUNNEL_DATA, OP_VIDEO_ACK, OP_VIDEO_FRAME,
     QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE,
     QOS_TELEMETRY_LEN, QosPipelineTelemetry, SessionLifecycleState, TERM_ACK_LEN,
-    TERM_DATA_HEADER_LEN, TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TRACKPAD_GESTURE_LEN, TUNNEL_ACK_LEN,
+    TERM_DATA_HEADER_LEN, TERM_RESIZE_LEN, TERM_SIGNAL_LEN, TILE_PATCH_BATCH_V2_FLAG_LZ4,
+    TILE_PATCH_V2_HEADER_LEN, TILE_PATCH_V2_OP_DEDUP_RUN_TAG, TILE_PATCH_V2_OP_ESCAPE_LEN,
+    TRACKPAD_GESTURE_LEN, TUNNEL_ACK_LEN,
     TUNNEL_CLOSE_FLAG_EOF, TUNNEL_CLOSE_FLAG_RST, TUNNEL_CLOSE_LEN, TUNNEL_DATA_HEADER_LEN,
     TermAckPacket, TermResizePacket,
     TermSignalCode, TermSignalPacket, TrackpadGestureKind, TrackpadGesturePhase, TunnelAckPacket,
     TunnelClosePacket, TilePatchBatch, TilePatchItem, VIDEO_ACK_EXT_LEN,
-    VIDEO_ACK_FLAG_FEC_RECOVERED,
+    VIDEO_ACK_FLAG_DEMOTE_UDP, VIDEO_ACK_FLAG_FEC_RECOVERED,
     VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VIDEO_ACK_LEN,
     VIDEO_FLAG_HYBRID_MASK, VIDEO_HEADER_LEN,
     VideoFrameAck, VideoFrameCodec, VideoFrameHeader, WHEEL_MOMENTUM_BEGIN,
@@ -417,6 +419,9 @@ pub struct MediaCapabilities {
     /// Whether this host supports experimental KuKu-GFX v1 hybrid lossless tile sharpening (`docs/34`).
     #[serde(default)]
     pub supports_hybrid_gfx_v1: bool,
+    /// Whether this host supports `TilePatchBatch v2` (`EXT_ID_GFX_TILE_PATCH_BATCH_V2 = 0x0104`).
+    #[serde(default)]
+    pub supports_hybrid_gfx_batch_v2: bool,
     /// Whether this host supports pure `kuku-tile` + `MoveRect` mode when no hardware encoder exists.
     #[serde(default)]
     pub supports_pure_tile_lite: bool,
@@ -697,6 +702,7 @@ impl TargetCapabilities {
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
                 supports_hybrid_gfx_v1: true,
+                supports_hybrid_gfx_batch_v2: true,
                 supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
@@ -763,6 +769,7 @@ impl TargetCapabilities {
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
                 supports_hybrid_gfx_v1: true,
+                supports_hybrid_gfx_batch_v2: true,
                 supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
@@ -827,6 +834,7 @@ impl TargetCapabilities {
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
                 supports_hybrid_gfx_v1: !codecs_empty,
+                supports_hybrid_gfx_batch_v2: !codecs_empty,
                 supports_pure_tile_lite: !codecs_empty,
                 ext: KrpExtBag::new(),
             },
@@ -903,6 +911,7 @@ impl TargetCapabilities {
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
                 supports_hybrid_gfx_v1: false,
+                supports_hybrid_gfx_batch_v2: false,
                 supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
@@ -969,6 +978,7 @@ impl TargetCapabilities {
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
                 supports_hybrid_gfx_v1: false,
+                supports_hybrid_gfx_batch_v2: false,
                 supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
@@ -1020,6 +1030,7 @@ impl TargetCapabilities {
                 mic_uplink_codecs: Vec::new(),
                 mic_sample_rates: Vec::new(),
                 supports_hybrid_gfx_v1: false,
+                supports_hybrid_gfx_batch_v2: false,
                 supports_pure_tile_lite: false,
                 ext: KrpExtBag::new(),
             },
@@ -1589,6 +1600,8 @@ pub enum KrpRpcRequest {
         max_patch_kbps: u32,
         #[serde(default)]
         allow_pure_tile_lite: bool,
+        #[serde(default)]
+        accepts_tile_batch_v2: bool,
     },
     /// Dispatches an OS-level shortcut combo (e.g. `alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`).
     SendKeyCombo {
@@ -3894,15 +3907,38 @@ mod tests {
         });
         let parsed_caps: MediaCapabilities = serde_json::from_value(legacy_caps).unwrap();
         assert!(!parsed_caps.supports_hybrid_gfx_v1);
+        assert!(!parsed_caps.supports_hybrid_gfx_batch_v2);
         assert!(!parsed_caps.supports_pure_tile_lite);
 
         let desktop = TargetCapabilities::for_desktop_host(RemoteNodeKind::MacOsDesktop, 1, 120);
         assert!(desktop.media.supports_hybrid_gfx_v1);
+        assert!(desktop.media.supports_hybrid_gfx_batch_v2);
         assert!(desktop.media.supports_pure_tile_lite);
 
         let headless = TargetCapabilities::for_desktop_host(RemoteNodeKind::LinuxDesktop, 1, 0);
         assert!(!headless.media.supports_hybrid_gfx_v1);
+        assert!(!headless.media.supports_hybrid_gfx_batch_v2);
         assert!(!headless.media.supports_pure_tile_lite);
+
+        // Legacy v1 request JSON omitting `accepts_tile_batch_v2` must default to false.
+        let legacy_req_json = serde_json::json!({
+            "method": "set_hybrid_gfx_mode",
+            "params": {
+                "target_id": "display-0",
+                "enable_hybrid": true,
+                "request_idr": false,
+                "max_patch_kbps": 12000
+            }
+        });
+        let legacy_req: KrpRpcRequest = serde_json::from_value(legacy_req_json).unwrap();
+        assert!(matches!(
+            legacy_req,
+            KrpRpcRequest::SetHybridGfxMode {
+                accepts_tile_batch_v2: false,
+                allow_pure_tile_lite: false,
+                ..
+            }
+        ));
 
         let req = KrpRpcRequest::SetHybridGfxMode {
             target_id: "display-0".into(),
@@ -3911,6 +3947,7 @@ mod tests {
             request_idr: false,
             max_patch_kbps: 12_000,
             allow_pure_tile_lite: true,
+            accepts_tile_batch_v2: true,
         };
         let req_json = serde_json::to_string(&req).unwrap();
         let req_dec: KrpRpcRequest = serde_json::from_str(&req_json).unwrap();
@@ -3921,6 +3958,7 @@ mod tests {
                 enable_hybrid: true,
                 max_patch_kbps: 12_000,
                 allow_pure_tile_lite: true,
+                accepts_tile_batch_v2: true,
                 ..
             }
         ));

@@ -77,6 +77,17 @@ pub const VIDEO_FLAG_HYBRID_MASK: u8 = 0x04;
 pub const EXT_ID_GFX_TILE_PATCH_BATCH_V1: u16 = 0x0102;
 /// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for KuKu-GFX v1 `kuku-tile` cursor bitmaps.
 pub const EXT_ID_GFX_CURSOR_BITMAP_V1: u16 = 0x0103;
+/// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for KuKu-GFX v2 tile patch batches
+/// (horizontal dedup runs + optional outer LZ4 raw block compression across batch items).
+pub const EXT_ID_GFX_TILE_PATCH_BATCH_V2: u16 = 0x0104;
+/// Flag bit in `TilePatchBatchV2` header signaling that the batch body is LZ4 raw-block compressed.
+pub const TILE_PATCH_BATCH_V2_FLAG_LZ4: u8 = 0x01;
+/// High tag bit in a v2 tile op indicating a 4-byte horizontal dedup run rather than a literal tile.
+pub const TILE_PATCH_V2_OP_DEDUP_RUN_TAG: u16 = 0x8000;
+/// Escape length tag in a v2 literal tile op followed by an explicit `u16 LE` payload length.
+pub const TILE_PATCH_V2_OP_ESCAPE_LEN: u16 = 0x7FFF;
+/// Fixed outer header length of a `TilePatchBatchV2` payload (`16` bytes, LE).
+pub const TILE_PATCH_V2_HEADER_LEN: usize = 16;
 /// Color-matrix flag bit in [`HybridVideoPrefix::color_flags`]: `1` = Full Range (`0..255`), `0` = Limited (`16..235`).
 pub const HYBRID_COLOR_FLAG_FULL_RANGE: u8 = 0x01;
 /// Color-space value in [`HybridVideoPrefix::color_flags`] bits `1..=2` for BT.709.
@@ -98,6 +109,8 @@ pub const VIDEO_ACK_FLAG_REQUEST_KEYFRAME: u8 = 0x01;
 pub const VIDEO_ACK_FLAG_UDP_LOSS_HINT: u8 = 0x02;
 /// Flag bit in `VideoFrameAck::flags` signaling that a lost UDP fragment was recovered via parity FEC.
 pub const VIDEO_ACK_FLAG_FEC_RECOVERED: u8 = 0x04;
+/// Flag bit in `VideoFrameAck::flags` requesting immediate host demotion from KRP-UDP video to the reliable stream.
+pub const VIDEO_ACK_FLAG_DEMOTE_UDP: u8 = 0x08;
 
 pub const VIDEO_HEADER_LEN: usize = 24;
 pub const AUDIO_HEADER_LEN: usize = 16;
@@ -1386,6 +1399,10 @@ impl VideoFrameAck {
     pub fn has_fec_recovered(self) -> bool {
         (self.flags & VIDEO_ACK_FLAG_FEC_RECOVERED) != 0
     }
+
+    pub fn requests_udp_demote(self) -> bool {
+        (self.flags & VIDEO_ACK_FLAG_DEMOTE_UDP) != 0
+    }
 }
 
 /// Flag bit in `QosPipelineTelemetry::flags` indicating parity FEC is currently active.
@@ -1885,7 +1902,9 @@ mod telemetry_tests {
 
         let ack = VideoFrameAck {
             acked_seq: 99,
-            flags: VIDEO_ACK_FLAG_UDP_LOSS_HINT | VIDEO_ACK_FLAG_FEC_RECOVERED,
+            flags: VIDEO_ACK_FLAG_UDP_LOSS_HINT
+                | VIDEO_ACK_FLAG_FEC_RECOVERED
+                | VIDEO_ACK_FLAG_DEMOTE_UDP,
             render_delay_ms: 5,
             rx_kbps_div8: 500,
             jitter_ms: 11,
@@ -1894,6 +1913,21 @@ mod telemetry_tests {
         assert!(!ack_dec.requests_keyframe());
         assert!(ack_dec.has_udp_loss_hint());
         assert!(ack_dec.has_fec_recovered());
+        assert!(ack_dec.requests_udp_demote());
+
+        let ack_short = VideoFrameAck {
+            acked_seq: 100,
+            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME
+                | VIDEO_ACK_FLAG_UDP_LOSS_HINT
+                | VIDEO_ACK_FLAG_DEMOTE_UDP,
+            render_delay_ms: 0,
+            ..Default::default()
+        };
+        let ack_short_dec =
+            VideoFrameAck::decode(&ack_short.encode()).expect("decode 8-byte ack");
+        assert!(ack_short_dec.requests_keyframe());
+        assert!(ack_short_dec.has_udp_loss_hint());
+        assert!(ack_short_dec.requests_udp_demote());
     }
 
     #[test]
