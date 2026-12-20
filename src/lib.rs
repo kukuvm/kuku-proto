@@ -2915,12 +2915,14 @@ mod tests {
 
         let def_prof = DynamicNetworkProfile::default();
         assert_eq!(def_prof.wan_max_height_px, 0);
-        assert_eq!(def_prof.relay_max_height_px, 1440);
+        assert_eq!(def_prof.relay_max_height_px, 0);
         assert_eq!(def_prof.lan_auto_bitrate_kbps, 50_000);
         assert_eq!(def_prof.wan_p2p_auto_bitrate_kbps, 24_000);
         assert_eq!(def_prof.relay_auto_bitrate_kbps, 10_000);
+        assert_eq!(def_prof.preferred_video_codec, PreferredVideoCodec::Auto);
+        assert!(def_prof.dynamic_codec_balance);
 
-        // Legacy uncustomized rev=1 default migrates caps & bitrates to QoS v3 baselines
+        // Legacy uncustomized rev=1 default migrates caps & bitrates to high-clarity viewport baselines
         let legacy_default = DynamicNetworkProfile {
             revision: 1,
             updated_at_ms: 0,
@@ -2934,10 +2936,31 @@ mod tests {
         }
         .sanitized();
         assert_eq!(legacy_default.wan_max_height_px, 0);
-        assert_eq!(legacy_default.relay_max_height_px, 1440);
+        assert_eq!(legacy_default.relay_max_height_px, 0);
         assert_eq!(legacy_default.lan_auto_bitrate_kbps, 50_000);
         assert_eq!(legacy_default.wan_p2p_auto_bitrate_kbps, 24_000);
         assert_eq!(legacy_default.relay_auto_bitrate_kbps, 10_000);
+
+        // Legacy control-center hardcoded `balanced-v1` template auto-heals 1080p relay cap & HW MFT flag
+        let legacy_admin = DynamicNetworkProfile {
+            revision: 4,
+            updated_at_ms: 1_700_000_000_000,
+            profile_label: "balanced-v1".into(),
+            relay_auto_bitrate_kbps: 14_000,
+            relay_max_height_px: 1080,
+            win_prefer_hw_mft: false,
+            preferred_video_codec: PreferredVideoCodec::Hevc,
+            dynamic_codec_balance: false,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(legacy_admin.relay_max_height_px, 0);
+        assert_eq!(legacy_admin.relay_auto_bitrate_kbps, 14_000);
+        assert!(legacy_admin.win_prefer_hw_mft);
+        let roundtrip: DynamicNetworkProfile =
+            serde_json::from_str(&serde_json::to_string(&legacy_admin).unwrap()).unwrap();
+        assert_eq!(roundtrip.preferred_video_codec, PreferredVideoCodec::Hevc);
+        assert!(!roundtrip.dynamic_codec_balance);
 
         // Operator-saved WAN P2P cap (`updated_at_ms > 0`) MUST be preserved
         let operator_cap = DynamicNetworkProfile {

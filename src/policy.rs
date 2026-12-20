@@ -370,7 +370,7 @@ fn default_wan_height_px() -> u32 {
     0
 }
 fn default_relay_height_px() -> u32 {
-    1440
+    0
 }
 fn default_multi_viewer_fps() -> u32 {
     60
@@ -463,6 +463,12 @@ pub struct DynamicNetworkProfile {
     pub multi_viewer_fps_cap: u32,
     #[serde(default = "default_true")]
     pub win_prefer_hw_mft: bool,
+    /// Global default video codec preference when client selects `Auto` (`auto` = Dynamic Codec Balance).
+    #[serde(default)]
+    pub preferred_video_codec: crate::PreferredVideoCodec,
+    /// Enables runtime dynamic codec balancing across `AV1 / HEVC / VP9 / H.264` based on resolution, FPS, link headroom, and decode delay.
+    #[serde(default = "default_true")]
+    pub dynamic_codec_balance: bool,
 
     // --- 4. Control-Plane Endpoint Migration & HA Failover ---
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -508,6 +514,8 @@ impl Default for DynamicNetworkProfile {
             relay_max_height_px: default_relay_height_px(),
             multi_viewer_fps_cap: default_multi_viewer_fps(),
             win_prefer_hw_mft: true,
+            preferred_video_codec: crate::PreferredVideoCodec::Auto,
+            dynamic_codec_balance: true,
             preferred_cloud_base_url: None,
             fallback_cloud_base_urls: Vec::new(),
         }
@@ -544,13 +552,14 @@ impl DynamicNetworkProfile {
         out.lan_default_fps = out.lan_default_fps.clamp(15, 144);
         out.wan_p2p_default_fps = out.wan_p2p_default_fps.clamp(15, 144);
         out.relay_default_fps = out.relay_default_fps.clamp(15, 144);
-        // Migrate legacy uncustomized default (`rev<=1, updated_at_ms==0, balanced_default`) to
-        // QoS v3 high-clarity baselines while strictly honoring any operator-saved profile.
+        // Migrate legacy uncustomized default (`rev<=1, updated_at_ms==0, balanced_default`) and
+        // legacy control-center hardcoded `balanced-v1` / `balanced-fast-v1` templates to high-clarity
+        // viewport-matched relay defaults while strictly honoring operator-saved custom caps.
         if out.updated_at_ms == 0 && out.revision <= 1 && out.profile_label == "balanced_default" {
             if out.wan_max_height_px == 1080 {
                 out.wan_max_height_px = 0;
             }
-            if out.relay_max_height_px == 1080 {
+            if matches!(out.relay_max_height_px, 1080 | 1440) {
                 out.relay_max_height_px = default_relay_height_px();
             }
             if out.lan_auto_bitrate_kbps == 20_000 {
@@ -562,6 +571,14 @@ impl DynamicNetworkProfile {
             if out.relay_auto_bitrate_kbps == 6_000 {
                 out.relay_auto_bitrate_kbps = default_relay_bitrate_kbps();
             }
+        } else if matches!(out.profile_label.as_str(), "balanced-v1" | "balanced-fast-v1") {
+            if matches!(out.relay_max_height_px, 1080 | 1440) {
+                out.relay_max_height_px = 0;
+            }
+            if out.relay_auto_bitrate_kbps == 6_000 {
+                out.relay_auto_bitrate_kbps = default_relay_bitrate_kbps();
+            }
+            out.win_prefer_hw_mft = true;
         }
         out.lan_auto_bitrate_kbps = out.lan_auto_bitrate_kbps.clamp(1_500, 100_000);
         out.wan_p2p_auto_bitrate_kbps = out.wan_p2p_auto_bitrate_kbps.clamp(1_000, 80_000);
@@ -569,12 +586,12 @@ impl DynamicNetworkProfile {
         out.wan_max_height_px = if out.wan_max_height_px == 0 {
             0
         } else {
-            out.wan_max_height_px.clamp(720, 2160)
+            out.wan_max_height_px.clamp(720, 4320)
         };
         out.relay_max_height_px = if out.relay_max_height_px == 0 {
             0
         } else {
-            out.relay_max_height_px.clamp(720, 2160)
+            out.relay_max_height_px.clamp(720, 4320)
         };
         out.multi_viewer_fps_cap = out.multi_viewer_fps_cap.clamp(15, 144);
         out.preferred_cloud_base_url = out
