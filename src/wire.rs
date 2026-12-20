@@ -106,6 +106,9 @@ pub const HYBRID_COLOR_SPACE_BT709: u8 = 0x00;
 pub const HYBRID_COLOR_SPACE_BT601: u8 = 0x02;
 /// Color-space value in [`HybridVideoPrefix::color_flags`] bits `1..=2` for BT.2020.
 pub const HYBRID_COLOR_SPACE_BT2020: u8 = 0x04;
+/// Flag bit in [`HybridVideoPrefix::color_flags`] signaling that `VideoFrameHeader::seq` jumped
+/// purely across lossless `TilePatchBatch` bypass frames (`0` dropped codec reference frames).
+pub const HYBRID_COLOR_FLAG_BYPASS_BRIDGE: u8 = 0x08;
 /// Fixed header size of [`HybridVideoPrefix`] (`[mask_len: u16 LE, color_flags: u8, grid_cols: u8]`).
 pub const HYBRID_VIDEO_PREFIX_HEADER_LEN: usize = 4;
 /// Maximum `MoveRectOp` records accepted inside a single [`TilePatchBatch`].
