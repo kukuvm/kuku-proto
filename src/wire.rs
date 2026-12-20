@@ -82,10 +82,20 @@ pub const EXT_ID_GFX_CURSOR_BITMAP_V1: u16 = 0x0103;
 pub const EXT_ID_GFX_TILE_PATCH_BATCH_V2: u16 = 0x0104;
 /// Flag bit in `TilePatchBatchV2` header signaling that the batch body is LZ4 raw-block compressed.
 pub const TILE_PATCH_BATCH_V2_FLAG_LZ4: u8 = 0x01;
+/// Flag bit in `TilePatchBatchV2` header signaling cross-frame 1024-slot history cache refs (`0x7800..=0x7BFF`).
+pub const TILE_PATCH_BATCH_V2_FLAG_HISTORY_CACHE: u8 = 0x02;
 /// High tag bit in a v2 tile op indicating a 4-byte horizontal dedup run rather than a literal tile.
 pub const TILE_PATCH_V2_OP_DEDUP_RUN_TAG: u16 = 0x8000;
 /// Escape length tag in a v2 literal tile op followed by an explicit `u16 LE` payload length.
 pub const TILE_PATCH_V2_OP_ESCAPE_LEN: u16 = 0x7FFF;
+/// Base tag for a 4-byte cross-frame direct-mapped history cache reference (`slot = tag & 0x03FF`).
+pub const TILE_PATCH_V2_OP_HISTORY_REF_BASE: u16 = 0x7800;
+/// Inclusive end tag for a 4-byte cross-frame direct-mapped history cache reference (`1024` slots).
+pub const TILE_PATCH_V2_OP_HISTORY_REF_END: u16 = 0x7BFF;
+/// Maximum direct literal payload length encodable in the v2 tag without using `0x7FFF` escape.
+pub const TILE_PATCH_V2_MAX_DIRECT_LITERAL_LEN: u16 = 0x77FF;
+/// Number of direct-mapped slots in the synchronized cross-frame tile history cache.
+pub const TILE_PATCH_HISTORY_CACHE_SLOTS: usize = 1024;
 /// Fixed outer header length of a `TilePatchBatchV2` payload (`16` bytes, LE).
 pub const TILE_PATCH_V2_HEADER_LEN: usize = 16;
 /// Color-matrix flag bit in [`HybridVideoPrefix::color_flags`]: `1` = Full Range (`0..255`), `0` = Limited (`16..235`).

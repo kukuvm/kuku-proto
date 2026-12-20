@@ -29,7 +29,10 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 ///
 /// ABI 15: adds `advance_mobile_host_antifraud_step` and `submit_mobile_host_antifraud_quiz` for the
 /// 9-step mobile controlled-side anti-fraud flow.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 15;
+///
+/// ABI 16: covers `totp_2fa_*` (`docs/30`), `get_host_totp_status`/`setup_host_totp`/... (`docs/32`),
+/// `set_hybrid_gfx_mode` (`docs/34`), `get_window_notch_geometry`, and `set_skipped_update_version`.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 16;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
