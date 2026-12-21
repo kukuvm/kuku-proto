@@ -1387,6 +1387,111 @@ pub struct CloudRegisterRequest {
     pub public_key_hex: String,
 }
 
+fn default_auth_ctx_true() -> bool {
+    true
+}
+
+/// Native client auth policy & Cloudflare Turnstile context returned by `GET /v1/auth/context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAuthContextResponse {
+    #[serde(default = "default_auth_ctx_true", alias = "allow_member_login")]
+    pub allow_member_login: bool,
+    #[serde(default = "default_auth_ctx_true", alias = "allow_member_register")]
+    pub allow_member_register: bool,
+    #[serde(default = "default_auth_ctx_true", alias = "allow_oauth_register")]
+    pub allow_oauth_register: bool,
+    #[serde(default, alias = "require_email_code_for_register")]
+    pub require_email_code_for_register: bool,
+    #[serde(default, alias = "enable_email_code_login")]
+    pub enable_email_code_login: bool,
+    #[serde(
+        default = "default_auth_ctx_true",
+        alias = "require_captcha_for_email_code"
+    )]
+    pub require_captcha_for_email_code: bool,
+    #[serde(default, alias = "allowed_registration_email_domains")]
+    pub allowed_registration_email_domains: Vec<String>,
+    #[serde(default, alias = "smtp_configured")]
+    pub smtp_configured: bool,
+    #[serde(default, alias = "turnstile_enabled")]
+    pub turnstile_enabled: bool,
+    #[serde(default, alias = "turnstile_site_key")]
+    pub turnstile_site_key: String,
+    #[serde(default, alias = "turnstile_require_on_register")]
+    pub turnstile_require_on_register: bool,
+    #[serde(default, alias = "turnstile_require_on_login")]
+    pub turnstile_require_on_login: bool,
+    #[serde(default, alias = "turnstile_require_on_email_code")]
+    pub turnstile_require_on_email_code: bool,
+    #[serde(default, alias = "turnstile_embed_url")]
+    pub turnstile_embed_url: String,
+}
+
+/// Graphic SVG CAPTCHA challenge returned by `GET /v1/auth/captcha`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudAuthCaptchaResponse {
+    #[serde(alias = "captcha_id")]
+    pub captcha_id: String,
+    #[serde(alias = "svg_data_uri")]
+    pub svg_data_uri: String,
+    #[serde(default, alias = "expires_in_secs")]
+    pub expires_in_secs: u64,
+}
+
+/// Request body for `POST /v1/auth/email-code/send`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSendAuthEmailCodeRequest {
+    pub purpose: String,
+    pub email: String,
+    #[serde(default, alias = "captcha_id", skip_serializing_if = "Option::is_none")]
+    pub captcha_id: Option<String>,
+    #[serde(default, alias = "captcha_code", skip_serializing_if = "Option::is_none")]
+    pub captcha_code: Option<String>,
+    #[serde(
+        default,
+        alias = "turnstile_token",
+        alias = "cfTurnstileResponse",
+        alias = "cf_turnstile_response",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub turnstile_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<String>,
+}
+
+/// Response body returned by `POST /v1/auth/email-code/send`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSendAuthEmailCodeResponse {
+    #[serde(default)]
+    pub sent: bool,
+    #[serde(default, alias = "target_email")]
+    pub target_email: String,
+    #[serde(default, alias = "cooldown_secs")]
+    pub cooldown_secs: u64,
+    #[serde(default, alias = "expires_in_secs")]
+    pub expires_in_secs: u64,
+}
+
+/// Native client passwordless email OTP login request (`POST /v1/auth/login-code`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudEmailCodeLoginRequest {
+    pub email: String,
+    #[serde(default, alias = "emailCode", alias = "code")]
+    pub email_code: String,
+    pub device_id: String,
+    pub device_name: String,
+    pub os_platform: String,
+    pub node_kind: RemoteNodeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apk_flavor: Option<AndroidApkFlavor>,
+    #[serde(default)]
+    pub public_key_hex: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudLoginResponse {
     pub user_id: String,
