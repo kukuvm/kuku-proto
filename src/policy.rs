@@ -36,7 +36,9 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// ABI 17: adds `get_cloud_auth_context` / `get_cloud_auth_captcha` / `send_cloud_auth_email_code`,
 /// extends `sign_in_pioneer_account` with `email_code` / `turnstile_token` / `login_method`, and
 /// adds `frame-src` CSP for in-app Turnstile embed.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 17;
+///
+/// ABI 18: adds `export_remote_host_diagnostic_logs_zip` Tauri command for Issue #82.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 18;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {

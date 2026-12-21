@@ -197,7 +197,40 @@ pub fn scrub_diagnostic_local_text(raw: &str) -> String {
     if raw.is_empty() {
         return String::new();
     }
-    let mut out = raw.replace(['\r', '\n'], " ");
+    let mut out = raw.to_owned();
+
+    // 0. Redact HTTP Cookie / Set-Cookie header lines BEFORE flattening newlines so a single
+    //    header does not swallow subsequent log lines in multi-line crash dumps.
+    for marker in ["set-cookie:", "cookie:"] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower_tail = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower_tail.find(marker) else {
+                break;
+            };
+            let idx = search_from + rel;
+            let val_start = idx + marker.len();
+            let ws_skip = out[val_start..]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            let val_start = val_start + ws_skip;
+            let rest = &out[val_start..];
+            if rest.starts_with("<REDACTED>") {
+                search_from = val_start + "<REDACTED>".len();
+                continue;
+            }
+            let val_len = rest.find(['\r', '\n']).unwrap_or(rest.len());
+            if val_len == 0 {
+                search_from = val_start;
+                continue;
+            }
+            out.replace_range(val_start..val_start + val_len, "<REDACTED>");
+            search_from = val_start + "<REDACTED>".len();
+        }
+    }
+
+    out = out.replace(['\r', '\n'], " ");
 
     // 1. Scrub OS user home paths
     for prefix in ["/Users/", "/home/", "C:\\Users\\", "c:\\Users\\", "C:/Users/", "c:/Users/"] {
@@ -226,29 +259,50 @@ pub fn scrub_diagnostic_local_text(raw: &str) -> String {
         }
     }
 
-    // 2. Scrub Bearer tokens & query/KV secrets (`token=`, `pin=`, `password=`, `access_token=`, `refresh_token=`, `secret=`)
-    for marker in [
-        "Bearer ",
-        "bearer ",
-        "access_token=",
-        "refresh_token=",
-        "token=",
-        "security_pin=",
-        "pin=",
-        "password=",
-        "secret=",
-    ] {
+    // 2a. Redact PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` .. `-----END ... PRIVATE KEY-----`)
+    while let Some(begin_idx) = out.find("-----BEGIN ") {
+        let after_begin = begin_idx + "-----BEGIN ".len();
+        let Some(hdr_end_rel) = out[after_begin..].find("-----") else {
+            break;
+        };
+        let label = &out[after_begin..after_begin + hdr_end_rel];
+        if !label.to_ascii_uppercase().contains("PRIVATE KEY") {
+            break;
+        }
+        let end_marker = format!("-----END {label}-----");
+        if let Some(end_rel) = out[after_begin + hdr_end_rel + 5..].find(&end_marker) {
+            let end_idx = after_begin + hdr_end_rel + 5 + end_rel + end_marker.len();
+            out.replace_range(begin_idx..end_idx, "[REDACTED_PRIVATE_KEY]");
+        } else {
+            out.replace_range(begin_idx..out.len(), "[REDACTED_PRIVATE_KEY]");
+            break;
+        }
+    }
+
+    // 2b. Case-insensitive scrubbing of Bearer/Basic headers and KV/JSON secrets
+    for marker in ["bearer ", "authorization: basic "] {
         let mut search_from = 0usize;
-        while let Some(rel) = out[search_from..].find(marker) {
+        while search_from < out.len() {
+            let lower_tail = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower_tail.find(marker) else {
+                break;
+            };
             let idx = search_from + rel;
             let val_start = idx + marker.len();
+            let ws_skip = out[val_start..]
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            let val_start = val_start + ws_skip;
             let rest = &out[val_start..];
             if rest.starts_with("<REDACTED>") {
                 search_from = val_start + "<REDACTED>".len();
                 continue;
             }
             let val_len = rest
-                .find(|c: char| c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
                 .unwrap_or(rest.len());
             if val_len == 0 {
                 search_from = val_start;
@@ -256,6 +310,88 @@ pub fn scrub_diagnostic_local_text(raw: &str) -> String {
             }
             out.replace_range(val_start..val_start + val_len, "<REDACTED>");
             search_from = val_start + "<REDACTED>".len();
+        }
+    }
+
+    for key in [
+        "access_token",
+        "refresh_token",
+        "totp_secret",
+        "recovery_code",
+        "private_key",
+        "security_pin",
+        "passphrase",
+        "password",
+        "api_key",
+        "secret",
+        "token",
+        "totp",
+        "pin",
+    ] {
+        let mut search_from = 0usize;
+        while search_from < out.len() {
+            let lower_tail = out[search_from..].to_ascii_lowercase();
+            let Some(rel) = lower_tail.find(key) else {
+                break;
+            };
+            let idx = search_from + rel;
+            let after_key = idx + key.len();
+            let prev_byte = if idx > 0 {
+                out.as_bytes().get(idx - 1).copied()
+            } else {
+                None
+            };
+            // Skip partial identifier prefixes like `pinned=` or `tokens_per_sec=`.
+            let valid_left = prev_byte
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+            if !valid_left {
+                search_from = after_key;
+                continue;
+            }
+            let mut cursor = after_key;
+            let bytes = out.as_bytes();
+            let mut quoted_key = false;
+            if prev_byte == Some(b'"') && bytes.get(cursor) == Some(&b'"') {
+                quoted_key = true;
+                cursor += 1;
+            }
+            while bytes.get(cursor).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+                cursor += 1;
+            }
+            let sep = bytes.get(cursor).copied();
+            let is_kv = sep == Some(b'=') || (sep == Some(b':') && (quoted_key || key != "pin"));
+            if !is_kv {
+                search_from = after_key;
+                continue;
+            }
+            cursor += 1;
+            while bytes.get(cursor).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+                cursor += 1;
+            }
+            let mut val_quoted = false;
+            if bytes.get(cursor) == Some(&b'"') {
+                val_quoted = true;
+                cursor += 1;
+            }
+            let rest = &out[cursor..];
+            if rest.starts_with("<REDACTED>") {
+                search_from = cursor + "<REDACTED>".len();
+                continue;
+            }
+            let val_len = if val_quoted {
+                rest.find(['"', '\r', '\n']).unwrap_or(rest.len())
+            } else {
+                rest.find(|c: char| {
+                    c.is_whitespace() || matches!(c, '&' | '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .unwrap_or(rest.len())
+            };
+            if val_len == 0 {
+                search_from = cursor;
+                continue;
+            }
+            out.replace_range(cursor..cursor + val_len, "<REDACTED>");
+            search_from = cursor + "<REDACTED>".len();
         }
     }
 
@@ -1039,6 +1175,32 @@ impl Subscriber for KuKuTracingDiagSubscriber {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrub_local_redacts_json_kv_headers_and_pem_keys() {
+        let pem_begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let pem_end = concat!("-----END ", "PRIVATE KEY-----");
+        let raw = format!(
+            "{{\"access_token\":\"jwt_xyz\",\"totp_secret\": \"JBSWY3DPEHPK3PXP\",\"api_key\":\"sk-123\"}} PASSWORD=s3cr3t Authorization: Basic dXNlcjpwYXNz\nCookie: sid=abcdef123; session=tok999\nrecovery_code=AAAA-BBBB passphrase=hunter2 {pem_begin}\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBK\n{pem_end} pinned=true"
+        );
+        let out = scrub_diagnostic_local_text(&raw);
+        for leaked in [
+            "jwt_xyz",
+            "JBSWY3DPEHPK3PXP",
+            "sk-123",
+            "s3cr3t",
+            "dXNlcjpwYXNz",
+            "abcdef123",
+            "tok999",
+            "AAAA-BBBB",
+            "hunter2",
+            "MIIEvgIBADAN",
+        ] {
+            assert!(!out.contains(leaked), "leaked {leaked} in: {out}");
+        }
+        assert!(out.contains("[REDACTED_PRIVATE_KEY]"), "got: {out}");
+        assert!(out.contains("pinned=true"), "word boundary preserved: {out}");
+    }
 
     #[test]
     fn scrub_upload_preserves_subnet_class_while_hiding_pii_and_exact_ips() {

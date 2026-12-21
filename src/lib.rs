@@ -1859,6 +1859,12 @@ pub enum KrpRpcRequest {
     InspectActiveFileDrag {
         target_id: String,
     },
+    /// Requests the controlled host to bundle its redacted diagnostic logs (+ optional crash reports)
+    /// into a `.zip` archive bounded by [`MAX_REMOTE_DIAG_ZIP_BYTES`] (`#82`).
+    ExportDiagnosticLogs {
+        #[serde(default = "default_true")]
+        include_crash_reports: bool,
+    },
     /// Universal forward-compatible RPC extension carrier over E2EE `ch-rpc`.
     KrpExtension {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1871,8 +1877,56 @@ pub enum KrpRpcRequest {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_persistent_true() -> bool {
     true
+}
+
+/// Maximum raw byte size of a remote host diagnostic log `.zip` bundle exported over KRP (`#82`).
+pub const MAX_REMOTE_DIAG_ZIP_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum Base64-encoded string length corresponding to [`MAX_REMOTE_DIAG_ZIP_BYTES`].
+pub const MAX_REMOTE_DIAG_ZIP_BASE64_LEN: usize = MAX_REMOTE_DIAG_ZIP_BYTES.div_ceil(3) * 4;
+
+/// Sanitizes a remote-supplied diagnostic log archive filename into a safe `.zip` basename.
+///
+/// Strips directory prefixes (`/` and `\`), retains only ASCII `[A-Za-z0-9._-]`, collapses leading
+/// dots, ensures a `.zip` suffix, caps length at 96 chars, and falls back to
+/// `"kuku-remote-host-diagnostics.zip"` when empty after sanitization.
+pub fn sanitize_remote_diag_zip_file_name(raw: &str) -> String {
+    const FALLBACK: &str = "kuku-remote-host-diagnostics.zip";
+    const MAX_LEN: usize = 96;
+
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let filtered: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let trimmed_trailing = filtered.trim_end_matches('.');
+    let without_ext = if trimmed_trailing.len() >= 4
+        && trimmed_trailing[trimmed_trailing.len() - 4..].eq_ignore_ascii_case(".zip")
+    {
+        &trimmed_trailing[..trimmed_trailing.len() - 4]
+    } else {
+        trimmed_trailing
+    };
+    let stem = without_ext.trim_start_matches('.').trim_end_matches('.');
+    if stem.is_empty() {
+        return FALLBACK.to_owned();
+    }
+
+    let max_stem = MAX_LEN - 4; // room for ".zip"
+    let capped_stem = if stem.len() > max_stem {
+        stem[..max_stem].trim_end_matches('.')
+    } else {
+        stem
+    };
+    if capped_stem.is_empty() {
+        return FALLBACK.to_owned();
+    }
+    format!("{capped_stem}.zip")
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -2376,6 +2430,18 @@ pub enum KrpRpcMessage {
         files: Vec<ClipboardFileItem>,
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         seq: u64,
+    },
+    /// Reply to [`KrpRpcRequest::ExportDiagnosticLogs`] carrying a Base64-encoded `.zip` archive (`#82`).
+    DiagnosticLogsBundle {
+        file_name: String,
+        zip_base64: String,
+        size_bytes: u64,
+        entries_count: u32,
+        host_version: String,
+        host_os: String,
+        host_arch: String,
+        total_lines: u32,
+        warn_error_count: u32,
     },
     /// Universal forward-compatible RPC reply / notification carrier over E2EE `ch-rpc`.
     KrpExtension {
@@ -4026,5 +4092,94 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn export_diagnostic_logs_rpc_roundtrips_and_sanitizes_zip_names() {
+        let req_default: KrpRpcRequest =
+            serde_json::from_str(r#"{"method":"export_diagnostic_logs","params":{}}"#).unwrap();
+        assert!(matches!(
+            req_default,
+            KrpRpcRequest::ExportDiagnosticLogs {
+                include_crash_reports: true
+            }
+        ));
+
+        let req = KrpRpcRequest::ExportDiagnosticLogs {
+            include_crash_reports: false,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        let req_dec: KrpRpcRequest = serde_json::from_str(&req_json).unwrap();
+        assert!(matches!(
+            req_dec,
+            KrpRpcRequest::ExportDiagnosticLogs {
+                include_crash_reports: false
+            }
+        ));
+
+        let msg = KrpRpcMessage::DiagnosticLogsBundle {
+            file_name: "kuku-diag-mac.zip".into(),
+            zip_base64: "UEsDBA==".into(),
+            size_bytes: 4,
+            entries_count: 3,
+            host_version: "0.1.9.001".into(),
+            host_os: "macos".into(),
+            host_arch: "aarch64".into(),
+            total_lines: 120,
+            warn_error_count: 2,
+        };
+        let msg_json = serde_json::to_string(&msg).unwrap();
+        let msg_dec: KrpRpcMessage = serde_json::from_str(&msg_json).unwrap();
+        assert!(matches!(
+            msg_dec,
+            KrpRpcMessage::DiagnosticLogsBundle {
+                file_name,
+                zip_base64,
+                size_bytes: 4,
+                entries_count: 3,
+                host_version,
+                host_os,
+                host_arch,
+                total_lines: 120,
+                warn_error_count: 2,
+            } if file_name == "kuku-diag-mac.zip"
+                && zip_base64 == "UEsDBA=="
+                && host_version == "0.1.9.001"
+                && host_os == "macos"
+                && host_arch == "aarch64"
+        ));
+
+        assert_eq!(
+            sanitize_remote_diag_zip_file_name("../../etc/passwd"),
+            "passwd.zip"
+        );
+        assert_eq!(
+            sanitize_remote_diag_zip_file_name(r"C:\logs\sub\host diag (1).ZIP"),
+            "hostdiag1.zip"
+        );
+        assert_eq!(
+            sanitize_remote_diag_zip_file_name("...hidden.zip"),
+            "hidden.zip"
+        );
+        assert_eq!(
+            sanitize_remote_diag_zip_file_name("..."),
+            "kuku-remote-host-diagnostics.zip"
+        );
+        assert_eq!(
+            sanitize_remote_diag_zip_file_name("///"),
+            "kuku-remote-host-diagnostics.zip"
+        );
+        assert_eq!(
+            sanitize_remote_diag_zip_file_name(".zip"),
+            "kuku-remote-host-diagnostics.zip"
+        );
+        let long_name = format!("{}.zip", "a".repeat(140));
+        let sanitized_long = sanitize_remote_diag_zip_file_name(&long_name);
+        assert_eq!(sanitized_long.len(), 96);
+        assert!(sanitized_long.ends_with(".zip"));
+        assert_eq!(
+            MAX_REMOTE_DIAG_ZIP_BASE64_LEN,
+            MAX_REMOTE_DIAG_ZIP_BYTES.div_ceil(3) * 4
+        );
     }
 }
