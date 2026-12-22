@@ -38,7 +38,9 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// adds `frame-src` CSP for in-app Turnstile embed.
 ///
 /// ABI 18: adds `export_remote_host_diagnostic_logs_zip` Tauri command for Issue #82.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 18;
+///
+/// ABI 19: adds `fetch_remote_host_diagnostic_log_summary` Tauri command for Issue #82 feedback attachment.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 19;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
