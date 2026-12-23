@@ -42,7 +42,9 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// ABI 19: adds `fetch_remote_host_diagnostic_log_summary` Tauri command for Issue #82 feedback attachment.
 ///
 /// ABI 20: adds Touch Keymap cloud library/roaming/share commands (`docs/36`) and Windows GPU adapter / encoder preference commands (`docs/37`).
-pub const KUKU_REMOTE_IPC_ABI: u32 = 20;
+///
+/// ABI 21: adds `hide_host_guard_for_session` Tauri command for hideable Host Guard banner.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 21;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
@@ -585,6 +587,9 @@ impl DynamicNetworkProfile {
             if matches!(out.relay_max_height_px, 1080 | 1440) {
                 out.relay_max_height_px = 0;
             }
+            if out.updated_at_ms == 0 && out.wan_p2p_auto_bitrate_kbps == 12_000 {
+                out.wan_p2p_auto_bitrate_kbps = default_wan_bitrate_kbps();
+            }
             if out.relay_auto_bitrate_kbps == 6_000 {
                 out.relay_auto_bitrate_kbps = default_relay_bitrate_kbps();
             }
@@ -676,5 +681,26 @@ mod tests {
             let ip: IpAddr = blocked.parse().unwrap();
             assert!(!is_lan_private_or_loopback_ip(ip), "{blocked} must be blocked");
         }
+    }
+
+    #[test]
+    fn balanced_template_migrates_stale_12m_wan_p2p_cap_only_when_uncustomized() {
+        let legacy = DynamicNetworkProfile {
+            profile_label: "balanced-v1".to_owned(),
+            updated_at_ms: 0,
+            wan_p2p_auto_bitrate_kbps: 12_000,
+            ..DynamicNetworkProfile::default()
+        }
+        .sanitized();
+        assert_eq!(legacy.wan_p2p_auto_bitrate_kbps, default_wan_bitrate_kbps());
+
+        let customized = DynamicNetworkProfile {
+            profile_label: "balanced-v1".to_owned(),
+            updated_at_ms: 1_700_000_000_000,
+            wan_p2p_auto_bitrate_kbps: 12_000,
+            ..DynamicNetworkProfile::default()
+        }
+        .sanitized();
+        assert_eq!(customized.wan_p2p_auto_bitrate_kbps, 12_000);
     }
 }
