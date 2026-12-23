@@ -40,7 +40,9 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// ABI 18: adds `export_remote_host_diagnostic_logs_zip` Tauri command for Issue #82.
 ///
 /// ABI 19: adds `fetch_remote_host_diagnostic_log_summary` Tauri command for Issue #82 feedback attachment.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 19;
+///
+/// ABI 20: adds Touch Keymap cloud library/roaming/share commands (`docs/36`) and Windows GPU adapter / encoder preference commands (`docs/37`).
+pub const KUKU_REMOTE_IPC_ABI: u32 = 20;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
