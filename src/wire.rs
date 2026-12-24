@@ -415,9 +415,9 @@ impl VideoFrameCodec {
 
     pub const fn efficiency_factor_vs_h264(self) -> f64 {
         match self {
-            Self::Av1 => 0.62,
-            Self::HevcAnnexB => 0.72,
-            Self::Vp9 => 0.78,
+            Self::Av1 => 0.58,
+            Self::HevcAnnexB => 0.70,
+            Self::Vp9 => 0.76,
             Self::H264Yuv444Dual => 1.40,
             _ => 1.0,
         }

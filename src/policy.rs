@@ -46,7 +46,9 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// ABI 21: adds `hide_host_guard_for_session` Tauri command for hideable Host Guard banner.
 ///
 /// ABI 22: adds `set_host_guard_theme_layout` and Microkernel Plugin Host / Marketplace IPC commands (`docs/38`).
-pub const KUKU_REMOTE_IPC_ABI: u32 = 22;
+///
+/// ABI 23: adds `set_stage_window_viewport_rect` and `route_cross_window_stage_pointer` for dual-fullscreen cross-window drag.
+pub const KUKU_REMOTE_IPC_ABI: u32 = 23;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
