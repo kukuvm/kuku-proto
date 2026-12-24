@@ -65,22 +65,82 @@ pub fn parse_semver_triple(raw: &str) -> Option<(u32, u32, u32)> {
     Some((maj, min, pat))
 }
 
-/// Parses 3-part SemVer (`"0.1.8"`) or 4-part KuKu build version (`"0.1.8.0009"`) into `(major, minor, patch, build)`.
+/// Parses 3-part SemVer (`"0.1.9"`) or 4-part KuKu dev build version (`"0.1.9.039"`) into `(major, minor, patch, rank)`.
+///
+/// Dual-track ranking rules (`docs/39`):
+/// - 4-segment dev build `X.Y.Z.BBB` -> `(X, Y, Z, BBB)` (`BBB` capped below `u32::MAX`)
+/// - 3-segment stable/store release `X.Y.Z` (no `-` pre-release) -> `(X, Y, Z, u32::MAX)`
+///   so `0.1.9.001 < 0.1.9.039 < 0.1.9 (stable/store) < 0.1.10.001 (next dev) < 0.1.10`
+/// - 3-segment pre-release `X.Y.Z-rc1` -> `(X, Y, Z, 0)`
 pub fn parse_version_quad(raw: &str) -> Option<(u32, u32, u32, u32)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let has_prerelease = match (trimmed.find('-'), trimmed.find('+')) {
+        (Some(dash), Some(plus)) => dash < plus,
+        (Some(_), None) => true,
+        _ => false,
+    };
     let core = trimmed.split(['-', '+']).next()?.trim();
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u32>().ok()?;
     let minor = parts.next()?.parse::<u32>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
     let build = match parts.next() {
-        Some(b) => b.parse::<u32>().ok()?,
-        None => 0,
+        Some(b) => b.parse::<u32>().ok()?.min(u32::MAX - 1),
+        None if has_prerelease => 0,
+        None => u32::MAX,
     };
     if parts.next().is_some() {
         return None;
     }
     Some((major, minor, patch, build))
+}
+
+/// Returns `true` iff `raw` is a strict 3-segment SemVer `X.Y.Z` (no `-`/`+` suffix),
+/// matching Stable & Store release rules (`docs/39`, `scripts/build-store-release.sh`).
+pub fn is_stable_semver_triple(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() || trimmed.contains(['-', '+']) {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 3
+}
+
+/// Returns `true` iff `raw` is a strict 4-segment KuKu dev build version `X.Y.Z.BBB`.
+pub fn is_dev_build_version(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty() || trimmed.contains(['-', '+']) {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in trimmed.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+/// Extracts the canonical 3-segment base SemVer (`"X.Y.Z"`) from a 3- or 4-segment version string.
+pub fn stable_base_semver(raw: &str) -> Option<String> {
+    let (maj, min, pat) = parse_semver_triple(raw)?;
+    Some(format!("{maj}.{min}.{pat}"))
+}
+
+/// Infers the dual-track release channel from the version format (`X.Y.Z` -> `"stable"`, otherwise `"dev"`).
+pub fn inferred_release_channel_from_version(raw: &str) -> &'static str {
+    if is_stable_semver_triple(raw) {
+        "stable"
+    } else {
+        "dev"
+    }
 }
 
 /// Returns `true` iff `candidate` is strictly newer than `current` (supports both `X.Y.Z` and `X.Y.Z.BBBB`).
@@ -2996,6 +3056,27 @@ mod self_hosted_relay_schema_tests {
         );
         assert!(sanitize_https_download_candidate("http://127.0.0.1:8080/a.gz", false).is_none());
         assert!(sanitize_https_download_candidate("http://127.0.0.1:8080/a.gz", true).is_some());
+    }
+
+    #[test]
+    fn dual_track_stable_triple_outranks_dev_quad_and_precedes_next_cycle() {
+        assert!(is_stable_semver_triple("0.1.9"));
+        assert!(!is_stable_semver_triple("0.1.9.039"));
+        assert!(!is_stable_semver_triple("0.1.9-rc1"));
+        assert!(is_dev_build_version("0.1.9.039"));
+        assert!(!is_dev_build_version("0.1.9"));
+        assert_eq!(stable_base_semver("0.1.9.039").as_deref(), Some("0.1.9"));
+        assert_eq!(inferred_release_channel_from_version("0.1.9"), "stable");
+        assert_eq!(inferred_release_channel_from_version("0.1.9.039"), "dev");
+
+        assert!(is_newer_semver("0.1.9", "0.1.9.039"));
+        assert!(!is_newer_semver("0.1.9.039", "0.1.9"));
+        assert!(is_newer_semver("0.1.10.001", "0.1.9"));
+        assert!(is_newer_semver("0.1.10", "0.1.9"));
+        assert!(is_newer_semver("0.1.9.040", "0.1.9.039"));
+        assert!(is_newer_semver("0.1.9", "0.1.9-rc1"));
+        assert!(!is_newer_semver("0.1.9", "0.1.9"));
+        assert!(is_same_major_minor_patch("0.1.9", "0.1.9.039"));
     }
 
     #[test]

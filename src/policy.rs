@@ -44,7 +44,9 @@ pub const KUKU_APP_DISPLAY_VERSION: &str = KUKU_APP_BASE_SEMVER;
 /// ABI 20: adds Touch Keymap cloud library/roaming/share commands (`docs/36`) and Windows GPU adapter / encoder preference commands (`docs/37`).
 ///
 /// ABI 21: adds `hide_host_guard_for_session` Tauri command for hideable Host Guard banner.
-pub const KUKU_REMOTE_IPC_ABI: u32 = 21;
+///
+/// ABI 22: adds `set_host_guard_theme_layout` and Microkernel Plugin Host / Marketplace IPC commands (`docs/38`).
+pub const KUKU_REMOTE_IPC_ABI: u32 = 22;
 
 #[derive(Default)]
 struct RuntimeVersionRegistry {
