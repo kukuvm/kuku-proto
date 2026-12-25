@@ -62,6 +62,8 @@ pub const OP_EXT_ENVELOPE: u8 = 0x70;
 /// Flag bit in [`KrpBinaryExtPacket::flags`] indicating the receiver must reject rather than
 /// silently ignore an unrecognized `ext_id`.
 pub const EXT_PACKET_FLAG_MUST_UNDERSTAND: u8 = 0x01;
+/// Flag bit in [`KrpBinaryExtPacket::flags`] indicating the payload is LZ4-compressed.
+pub const EXT_PACKET_FLAG_LZ4: u8 = 0x02;
 /// Fixed header length of [`KrpBinaryExtPacket`] (`8` bytes).
 pub const EXT_ENVELOPE_HEADER_LEN: usize = 8;
 /// Maximum payload bytes allowed in a single [`KrpBinaryExtPacket`] (`4 MiB`).
@@ -73,6 +75,8 @@ pub const TUNNEL_CLOSE_FLAG_RST: u8 = 0x02;
 /// Flag bit in `VideoFrameHeader` flags byte (`packet[2]`) signaling that the payload begins
 /// with a compact [`HybridVideoPrefix`] carrying an atomic `R8UI`-aligned dirty tile bitmap.
 pub const VIDEO_FLAG_HYBRID_MASK: u8 = 0x04;
+/// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for file transfer chunk frames (v1).
+pub const EXT_ID_FILE_CHUNK_V1: u16 = 0x0020;
 /// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for KuKu-GFX v1 lossless tile patch batches.
 pub const EXT_ID_GFX_TILE_PATCH_BATCH_V1: u16 = 0x0102;
 /// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for KuKu-GFX v1 `kuku-tile` cursor bitmaps.
@@ -2100,7 +2104,7 @@ pub struct ImaAdpcmStereoEncoder {
     idx_l: i32,
     pred_r: i32,
     idx_r: i32,
-    silent_tail_left: u8,
+    hangover_frames: u8,
 }
 
 impl ImaAdpcmStereoEncoder {
@@ -2112,7 +2116,7 @@ impl ImaAdpcmStereoEncoder {
             idx_l: 0,
             pred_r: 0,
             idx_r: 0,
-            silent_tail_left: 2,
+            hangover_frames: 0,
         }
     }
 
@@ -2121,20 +2125,29 @@ impl ImaAdpcmStereoEncoder {
         if frames == 0 || frames > 4096 {
             return None;
         }
-        let peak = interleaved_stereo
-            .iter()
-            .fold(0i32, |acc, &s| acc.max(i32::from(s).abs()));
-        if peak <= 3 {
-            if self.silent_tail_left == 0 {
+        let samples = &interleaved_stereo[..frames * 2];
+        let mut peak = 0i32;
+        let mut sum_abs = 0u64;
+        for &s in samples {
+            let a = i32::from(s).abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_abs += a as u64;
+        }
+        let total_samples = samples.len() as u64;
+        let is_silent = peak <= 24 && (sum_abs / total_samples) <= 6;
+        if is_silent {
+            if self.hangover_frames == 0 {
                 self.pred_l = 0;
                 self.idx_l = 0;
                 self.pred_r = 0;
                 self.idx_r = 0;
                 return None;
             }
-            self.silent_tail_left -= 1;
+            self.hangover_frames -= 1;
         } else {
-            self.silent_tail_left = 2;
+            self.hangover_frames = 8;
         }
 
         self.seq = self.seq.wrapping_add(1);
@@ -2482,10 +2495,8 @@ mod telemetry_tests {
     #[test]
     fn ima_adpcm_stereo_audio_frame_roundtrip_and_silence_gate() {
         let mut enc = ImaAdpcmStereoEncoder::new(24_000);
-        // Pure digital silence after 2 comfort frames returns None (0 KB/s idle audio!)
+        // Pure digital silence before any active audio returns None immediately (0 bps idle).
         let silence = vec![0i16; 480 * 2];
-        assert!(enc.encode_frame(&silence).is_some());
-        assert!(enc.encode_frame(&silence).is_some());
         assert!(enc.encode_frame(&silence).is_none());
 
         // 440Hz + 880Hz stereo test wave
@@ -2517,6 +2528,44 @@ mod telemetry_tests {
             .sum::<f64>()
             / (pcm.len() as f64);
         assert!(mse.sqrt() < 950.0, "IMA-ADPCM stereo RMSE too high: {}", mse.sqrt());
+
+        // OS mixer float-to-s16 dither (±12 LSB peak, avg <= 6) suppresses to None after 8 hangover frames (160ms).
+        let dither: Vec<i16> = (0..(480 * 2))
+            .map(|i| match i % 4 {
+                0 => 12,
+                1 => -12,
+                _ => 0,
+            })
+            .collect();
+        for _ in 0..8 {
+            assert!(
+                enc.encode_frame(&dither).is_some(),
+                "hangover frame should encode smooth decay"
+            );
+        }
+        assert!(
+            enc.encode_frame(&dither).is_none(),
+            "±12 LSB dither must gate to 0 bps after hangover"
+        );
+        assert!(
+            enc.encode_frame(&silence).is_none(),
+            "sustained silence stays gated at 0 bps"
+        );
+
+        // Quiet -45 dBFS speech (peak ~185) must open the gate and encode without clipping.
+        let mut quiet_speech = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let t = i as f32 / 24_000.0;
+            let s = ((t * 300.0 * core::f32::consts::TAU).sin() * 185.0) as i16;
+            quiet_speech.push(s);
+            quiet_speech.push(s);
+        }
+        let quiet_pkt = enc
+            .encode_frame(&quiet_speech)
+            .expect("quiet -45 dBFS speech must pass noise gate");
+        let (_, quiet_dec) =
+            decode_audio_frame_to_interleaved_i16(&quiet_pkt).expect("decode quiet speech");
+        assert!(quiet_dec.iter().any(|&s| s.abs() > 0));
     }
 
     #[test]

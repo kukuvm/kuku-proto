@@ -1439,6 +1439,10 @@ pub enum KrpRpcRequest {
         /// Optional KuKu-GFX v1 idle patch burst bitrate ceiling (kbps).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_patch_kbps: Option<u32>,
+        /// Optional client UDP fast-path ephemeral port (`>= 1024`) on direct non-relay sessions so
+        /// the host can emit a post-TCP `UDP_PKT_HOLE_PUNCH` pinhole burst across stateful SPI firewalls.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_udp_port: Option<u16>,
     },
     UnsubscribeStream,
     UnsubscribeStreamSlot {
@@ -3321,6 +3325,7 @@ mod tests {
                 preferred_codec,
                 hybrid_gfx,
                 max_patch_kbps,
+                client_udp_port,
             } => {
                 assert_eq!(target_id, "display-0");
                 assert_eq!(max_fps, 60);
@@ -3329,6 +3334,7 @@ mod tests {
                 assert_eq!(preferred_codec, None);
                 assert_eq!(hybrid_gfx, None);
                 assert_eq!(max_patch_kbps, None);
+                assert_eq!(client_udp_port, None);
             }
             other => panic!("expected SubscribeStream, got {other:?}"),
         }
@@ -3341,6 +3347,7 @@ mod tests {
             preferred_codec: None,
             hybrid_gfx: None,
             max_patch_kbps: None,
+            client_udp_port: None,
         })
         .unwrap();
         assert!(
@@ -3355,6 +3362,10 @@ mod tests {
             !primary_sub_json.contains("hybrid_gfx"),
             "None hybrid_gfx must be omitted on wire for legacy host compatibility"
         );
+        assert!(
+            !primary_sub_json.contains("client_udp_port"),
+            "None client_udp_port must be omitted on wire for legacy host compatibility"
+        );
 
         let slot_sub = KrpRpcRequest::SubscribeStream {
             target_id: "display-1".into(),
@@ -3364,12 +3375,14 @@ mod tests {
             preferred_codec: Some(PreferredVideoCodec::Hevc),
             hybrid_gfx: Some(false),
             max_patch_kbps: Some(8_000),
+            client_udp_port: Some(54321),
         };
         let slot_sub_json = serde_json::to_string(&slot_sub).unwrap();
         assert!(slot_sub_json.contains("\"stream_slot\":2"));
         assert!(slot_sub_json.contains("\"preferred_codec\":\"hevc\""));
         assert!(slot_sub_json.contains("\"Av1\""));
         assert!(slot_sub_json.contains("\"Vp9\""));
+        assert!(slot_sub_json.contains("\"client_udp_port\":54321"));
         match serde_json::from_str::<KrpRpcRequest>(&slot_sub_json).unwrap() {
             KrpRpcRequest::SubscribeStream {
                 target_id,
@@ -3378,6 +3391,7 @@ mod tests {
                 accepted_codecs,
                 hybrid_gfx,
                 max_patch_kbps,
+                client_udp_port,
                 ..
             } => {
                 assert_eq!(target_id, "display-1");
@@ -3387,6 +3401,7 @@ mod tests {
                 assert!(accepted_codecs.contains(&VideoFrameCodec::Vp9));
                 assert_eq!(hybrid_gfx, Some(false));
                 assert_eq!(max_patch_kbps, Some(8_000));
+                assert_eq!(client_udp_port, Some(54321));
             }
             other => panic!("expected SubscribeStream, got {other:?}"),
         }
