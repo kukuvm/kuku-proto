@@ -335,9 +335,12 @@ fn default_profile_label() -> String {
 }
 fn default_stun_servers() -> Vec<String> {
     vec![
-        "stun.qq.com:3478".to_owned(),
         "stun.miwifi.com:3478".to_owned(),
+        "stun.chat.bilibili.com:3478".to_owned(),
+        "stun.qq.com:3478".to_owned(),
+        "stun.hitv.com:3478".to_owned(),
         "stun.cloudflare.com:3478".to_owned(),
+        "stun.syncthing.net:3478".to_owned(),
     ]
 }
 fn default_stun_timeout_ms() -> u32 {

@@ -40,6 +40,8 @@ const RECENT_RING_CAP: usize = 320;
 const STICKY_ALERT_CAP: usize = 80;
 const MAX_EXPORT_CHARS: usize = 48_000;
 const MAX_LINE_CHARS: usize = 512;
+const DIAG_WRITER_QUEUE_CAP: usize = 512;
+const DIAG_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
 
 static DIAG_VERBOSE_ENV: OnceLock<bool> = OnceLock::new();
 static DIAG_VERBOSE_CACHED: std::sync::atomic::AtomicBool =
@@ -761,14 +763,113 @@ fn gc_stale_files_in_dir(dir: &Path, keep_active_log: bool) {
     }
 }
 
-fn run_gc(inner: &DiagInner) {
-    gc_stale_files_in_dir(&inner.primary_dir, true);
-    if let Some(ref ext) = inner.android_mirror_dir {
+fn run_gc_dirs(primary_dir: &Path, android_mirror_dir: Option<&Path>, data_dir: &Path) {
+    gc_stale_files_in_dir(primary_dir, true);
+    if let Some(ext) = android_mirror_dir {
         gc_stale_files_in_dir(ext, true);
     }
-    let crash_dir = inner.data_dir.join("crash_guard");
+    let crash_dir = data_dir.join("crash_guard");
     if crash_dir.is_dir() {
         gc_stale_files_in_dir(&crash_dir, false);
+    }
+}
+
+fn run_gc(inner: &DiagInner) {
+    run_gc_dirs(
+        &inner.primary_dir,
+        inner.android_mirror_dir.as_deref(),
+        &inner.data_dir,
+    );
+}
+
+enum DiagWriteCmd {
+    Append {
+        primary_dir: PathBuf,
+        android_mirror_dir: Option<PathBuf>,
+        line: String,
+        gc_data_dir: Option<PathBuf>,
+    },
+    Clear {
+        primary_dir: PathBuf,
+        android_mirror_dir: Option<PathBuf>,
+        line: String,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+static DIAG_WRITER_TX: OnceLock<Option<std::sync::mpsc::SyncSender<DiagWriteCmd>>> =
+    OnceLock::new();
+
+fn diag_writer_tx() -> Option<&'static std::sync::mpsc::SyncSender<DiagWriteCmd>> {
+    DIAG_WRITER_TX
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<DiagWriteCmd>(DIAG_WRITER_QUEUE_CAP);
+            let spawned = std::thread::Builder::new()
+                .name("kuku-diag-writer".to_owned())
+                .spawn(move || {
+                    while let Ok(cmd) = rx.recv() {
+                        match cmd {
+                            DiagWriteCmd::Append {
+                                primary_dir,
+                                android_mirror_dir,
+                                line,
+                                gc_data_dir,
+                            } => {
+                                append_line_with_rotation(&primary_dir, &line);
+                                if let Some(ref ext) = android_mirror_dir {
+                                    append_line_with_rotation(ext, &line);
+                                }
+                                if let Some(ref data_dir) = gc_data_dir {
+                                    run_gc_dirs(
+                                        &primary_dir,
+                                        android_mirror_dir.as_deref(),
+                                        data_dir,
+                                    );
+                                }
+                            }
+                            DiagWriteCmd::Clear {
+                                primary_dir,
+                                android_mirror_dir,
+                                line,
+                            } => {
+                                for dir in std::iter::once(&primary_dir)
+                                    .chain(android_mirror_dir.iter())
+                                {
+                                    let _ = fs::remove_file(dir.join(ACTIVE_LOG_NAME));
+                                    let _ = fs::remove_file(dir.join(ROTATED_LOG_NAME));
+                                }
+                                append_line_with_rotation(&primary_dir, &line);
+                                if let Some(ref ext) = android_mirror_dir {
+                                    append_line_with_rotation(ext, &line);
+                                }
+                            }
+                            DiagWriteCmd::Flush(ack) => {
+                                let _ = ack.try_send(());
+                            }
+                        }
+                    }
+                });
+            if spawned.is_ok() { Some(tx) } else { None }
+        })
+        .as_ref()
+}
+
+fn enqueue_diag_cmd(cmd: DiagWriteCmd) {
+    if let Some(tx) = diag_writer_tx() {
+        let _ = tx.try_send(cmd);
+    }
+}
+
+fn flush_diag_writer(timeout: Duration) {
+    if is_diag_memory_only() {
+        return;
+    }
+    let Some(tx) = DIAG_WRITER_TX.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    if tx.try_send(DiagWriteCmd::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(timeout);
     }
 }
 
@@ -808,8 +909,13 @@ fn hydrate_rings_from_disk(inner: &mut DiagInner) {
     }
 }
 
-fn emit_formatted_line(inner: &mut DiagInner, level: DiagLevel, category: &str, clean_msg: &str) {
-    let ts = format_timestamp_now();
+fn emit_formatted_line(
+    inner: &mut DiagInner,
+    ts: &str,
+    level: DiagLevel,
+    category: &str,
+    clean_msg: &str,
+) -> Option<DiagWriteCmd> {
     let line = format!("{ts} [{}] [{category}] {clean_msg}", level.as_str());
 
     if inner.recent_lines.len() >= RECENT_RING_CAP {
@@ -824,25 +930,34 @@ fn emit_formatted_line(inner: &mut DiagInner, level: DiagLevel, category: &str, 
         inner.sticky_alerts.push_back(line.clone());
     }
 
-    if !is_diag_memory_only() {
-        append_line_with_rotation(&inner.primary_dir, &line);
-        if let Some(ref ext) = inner.android_mirror_dir {
-            append_line_with_rotation(ext, &line);
-        }
-        inner.write_count = inner.write_count.saturating_add(1);
-        if inner.write_count.is_multiple_of(GC_EVERY_N_WRITES) {
-            run_gc(inner);
-        }
+    if is_diag_memory_only() {
+        return None;
     }
-    mirror_to_android_logcat(level, category, clean_msg);
+    inner.write_count = inner.write_count.saturating_add(1);
+    let gc_data_dir = if inner.write_count.is_multiple_of(GC_EVERY_N_WRITES) {
+        Some(inner.data_dir.clone())
+    } else {
+        None
+    };
+    Some(DiagWriteCmd::Append {
+        primary_dir: inner.primary_dir.clone(),
+        android_mirror_dir: inner.android_mirror_dir.clone(),
+        line,
+        gc_data_dir,
+    })
 }
 
-fn flush_dedup_streak(inner: &mut DiagInner) {
-    if let Some(streak) = inner.last_dedup.take()
-        && streak.repeats > 0 {
-            let summary = format!("{} (repeated {} more times)", streak.message, streak.repeats);
-            emit_formatted_line(inner, streak.level, &streak.category, &summary);
-        }
+type FlushedDedup = (DiagLevel, String, String, Option<DiagWriteCmd>);
+
+fn flush_dedup_streak(inner: &mut DiagInner, ts: &str) -> Option<FlushedDedup> {
+    let streak = inner.last_dedup.take()?;
+    if streak.repeats > 0 {
+        let summary = format!("{} (repeated {} more times)", streak.message, streak.repeats);
+        let cmd = emit_formatted_line(inner, ts, streak.level, &streak.category, &summary);
+        Some((streak.level, streak.category, summary, cmd))
+    } else {
+        None
+    }
 }
 
 /// Initializes the global auto-rotating diagnostic logger, hydrates previous-session rings,
@@ -937,13 +1052,15 @@ pub fn record_diag(level: DiagLevel, category: &str, message: &str) {
         mirror_to_android_logcat(level, cat, &clean_msg);
         return;
     };
-    let Ok(mut inner) = lock.lock() else {
-        return;
-    };
+    let ts = format_timestamp_now();
+    let (flushed, emitted_cmd) = {
+        let Ok(mut inner) = lock.lock() else {
+            return;
+        };
 
-    let now = Instant::now();
-    if let Some(ref mut prev) = inner.last_dedup
-        && prev.level == level
+        let now = Instant::now();
+        if let Some(ref mut prev) = inner.last_dedup
+            && prev.level == level
             && prev.category == cat
             && prev.message == clean_msg
             && now.saturating_duration_since(prev.started_at) <= DEDUP_WINDOW
@@ -951,15 +1068,27 @@ pub fn record_diag(level: DiagLevel, category: &str, message: &str) {
             prev.repeats = prev.repeats.saturating_add(1);
             return;
         }
-    flush_dedup_streak(&mut inner);
-    emit_formatted_line(&mut inner, level, cat, &clean_msg);
-    inner.last_dedup = Some(DedupStreak {
-        level,
-        category: cat.to_owned(),
-        message: clean_msg,
-        started_at: now,
-        repeats: 0,
-    });
+        let flushed = flush_dedup_streak(&mut inner, &ts);
+        let emitted_cmd = emit_formatted_line(&mut inner, &ts, level, cat, &clean_msg);
+        inner.last_dedup = Some(DedupStreak {
+            level,
+            category: cat.to_owned(),
+            message: clean_msg.clone(),
+            started_at: now,
+            repeats: 0,
+        });
+        (flushed, emitted_cmd)
+    };
+    if let Some((f_lvl, f_cat, f_msg, f_cmd)) = flushed {
+        if let Some(cmd) = f_cmd {
+            enqueue_diag_cmd(cmd);
+        }
+        mirror_to_android_logcat(f_lvl, &f_cat, &f_msg);
+    }
+    if let Some(cmd) = emitted_cmd {
+        enqueue_diag_cmd(cmd);
+    }
+    mirror_to_android_logcat(level, cat, &clean_msg);
 }
 
 /// Exports a bounded diagnostic log snapshot for UI preview or Customer Feedback upload.
@@ -979,101 +1108,115 @@ pub fn get_diagnostic_log_snapshot(
             adb_pull_hint: None,
         };
     };
-    let Ok(mut inner) = lock.lock() else {
-        return DiagnosticLogSnapshot {
-            log_text: String::new(),
-            total_lines: 0,
-            warn_error_count: 0,
-            log_file_path: String::new(),
-            adb_pull_hint: None,
+    let ts = format_timestamp_now();
+    let (flushed, snapshot) = {
+        let Ok(mut inner) = lock.lock() else {
+            return DiagnosticLogSnapshot {
+                log_text: String::new(),
+                total_lines: 0,
+                warn_error_count: 0,
+                log_file_path: String::new(),
+                adb_pull_hint: None,
+            };
         };
-    };
-    flush_dedup_streak(&mut inner);
+        let flushed = flush_dedup_streak(&mut inner, &ts);
 
-    let mut selected: Vec<String> = Vec::with_capacity(limit + 32);
-    if warn_only {
-        let start = inner.sticky_alerts.len().saturating_sub(limit);
-        for line in inner.sticky_alerts.iter().skip(start) {
-            selected.push(line.clone());
+        let mut selected: Vec<String> = Vec::with_capacity(limit + 32);
+        if warn_only {
+            let start = inner.sticky_alerts.len().saturating_sub(limit);
+            for line in inner.sticky_alerts.iter().skip(start) {
+                selected.push(line.clone());
+            }
+        } else {
+            let recent_full_start = inner.recent_lines.len().saturating_sub(limit);
+            let recent_full: Vec<&String> = inner
+                .recent_lines
+                .iter()
+                .skip(recent_full_start)
+                .map(|(_, s)| s)
+                .collect();
+            // Keep sticky WARN/ERROR lines that already scrolled out of `recent_full` (up to half the budget)
+            let max_sticky_prepend = (limit / 2).max(1);
+            let mut missing_alerts: Vec<String> = inner
+                .sticky_alerts
+                .iter()
+                .filter(|alert| !recent_full.contains(alert))
+                .cloned()
+                .collect();
+            if missing_alerts.len() > max_sticky_prepend {
+                let drop_n = missing_alerts.len() - max_sticky_prepend;
+                missing_alerts.drain(..drop_n);
+            }
+            let recent_budget = limit.saturating_sub(missing_alerts.len());
+            let recent_start = inner.recent_lines.len().saturating_sub(recent_budget);
+            selected.extend(missing_alerts);
+            for (_, line) in inner.recent_lines.iter().skip(recent_start) {
+                selected.push(line.clone());
+            }
         }
-    } else {
-        let recent_full_start = inner.recent_lines.len().saturating_sub(limit);
-        let recent_full: Vec<&String> = inner
-            .recent_lines
-            .iter()
-            .skip(recent_full_start)
-            .map(|(_, s)| s)
-            .collect();
-        // Keep sticky WARN/ERROR lines that already scrolled out of `recent_full` (up to half the budget)
-        let max_sticky_prepend = (limit / 2).max(1);
-        let mut missing_alerts: Vec<String> = inner
-            .sticky_alerts
-            .iter()
-            .filter(|alert| !recent_full.contains(alert))
-            .cloned()
-            .collect();
-        if missing_alerts.len() > max_sticky_prepend {
-            let drop_n = missing_alerts.len() - max_sticky_prepend;
-            missing_alerts.drain(..drop_n);
+
+        let warn_error_count = inner.sticky_alerts.len();
+        let total_lines = selected.len();
+
+        let header = format!(
+            "# KuKu Diagnostics · product={} version={} os={}/{} alerts={}\n",
+            inner.product,
+            inner.app_version,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            warn_error_count,
+        );
+        let mut body = String::with_capacity(header.len() + selected.len() * 96);
+        body.push_str(&header);
+        for l in &selected {
+            body.push_str(l);
+            body.push('\n');
         }
-        let recent_budget = limit.saturating_sub(missing_alerts.len());
-        let recent_start = inner.recent_lines.len().saturating_sub(recent_budget);
-        selected.extend(missing_alerts);
-        for (_, line) in inner.recent_lines.iter().skip(recent_start) {
-            selected.push(line.clone());
-        }
-    }
+        let final_text = if for_upload {
+            scrub_diagnostic_upload_text(&body)
+        } else {
+            body
+        };
+        let capped_text = if final_text.chars().count() > MAX_EXPORT_CHARS {
+            let skip = final_text.chars().count() - MAX_EXPORT_CHARS;
+            final_text.chars().skip(skip).collect()
+        } else {
+            final_text
+        };
 
-    let warn_error_count = inner.sticky_alerts.len();
-    let total_lines = selected.len();
+        let display_path = inner
+            .android_mirror_dir
+            .as_ref()
+            .unwrap_or(&inner.primary_dir)
+            .join(ACTIVE_LOG_NAME)
+            .to_string_lossy()
+            .into_owned();
 
-    let header = format!(
-        "# KuKu Diagnostics · product={} version={} os={}/{} alerts={}\n",
-        inner.product,
-        inner.app_version,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        warn_error_count,
-    );
-    let mut body = String::with_capacity(header.len() + selected.len() * 96);
-    body.push_str(&header);
-    for l in &selected {
-        body.push_str(l);
-        body.push('\n');
-    }
-    let final_text = if for_upload {
-        scrub_diagnostic_upload_text(&body)
-    } else {
-        body
-    };
-    let capped_text = if final_text.chars().count() > MAX_EXPORT_CHARS {
-        let skip = final_text.chars().count() - MAX_EXPORT_CHARS;
-        final_text.chars().skip(skip).collect()
-    } else {
-        final_text
-    };
+        let adb_pull_hint = inner.android_pkg_id.as_ref().map(|pkg| {
+            format!(
+                "adb shell cat /sdcard/Android/data/{pkg}/files/diagnostics/{ACTIVE_LOG_NAME}  |  adb logcat -d -s {DIAG_LOG_ANDROID_TAG}"
+            )
+        });
 
-    let display_path = inner
-        .android_mirror_dir
-        .as_ref()
-        .unwrap_or(&inner.primary_dir)
-        .join(ACTIVE_LOG_NAME)
-        .to_string_lossy()
-        .into_owned();
-
-    let adb_pull_hint = inner.android_pkg_id.as_ref().map(|pkg| {
-        format!(
-            "adb shell cat /sdcard/Android/data/{pkg}/files/diagnostics/{ACTIVE_LOG_NAME}  |  adb logcat -d -s {DIAG_LOG_ANDROID_TAG}"
+        (
+            flushed,
+            DiagnosticLogSnapshot {
+                log_text: capped_text,
+                total_lines,
+                warn_error_count,
+                log_file_path: display_path,
+                adb_pull_hint,
+            },
         )
-    });
-
-    DiagnosticLogSnapshot {
-        log_text: capped_text,
-        total_lines,
-        warn_error_count,
-        log_file_path: display_path,
-        adb_pull_hint,
+    };
+    if let Some((f_lvl, f_cat, f_msg, f_cmd)) = flushed {
+        if let Some(cmd) = f_cmd {
+            enqueue_diag_cmd(cmd);
+        }
+        mirror_to_android_logcat(f_lvl, &f_cat, &f_msg);
     }
+    flush_diag_writer(DIAG_FLUSH_TIMEOUT);
+    snapshot
 }
 
 /// Clears both in-memory diagnostic rings and on-disk rotating log segments.
@@ -1081,17 +1224,33 @@ pub fn clear_diagnostic_logs() {
     let Some(lock) = DIAG_STATE.get() else {
         return;
     };
-    let Ok(mut inner) = lock.lock() else {
-        return;
+    let ts = format_timestamp_now();
+    let clear_msg = "diagnostic logs cleared by user";
+    let clear_cmd = {
+        let Ok(mut inner) = lock.lock() else {
+            return;
+        };
+        inner.recent_lines.clear();
+        inner.sticky_alerts.clear();
+        inner.last_dedup = None;
+        match emit_formatted_line(&mut inner, &ts, DiagLevel::Info, "diag.gc", clear_msg) {
+            Some(DiagWriteCmd::Append {
+                primary_dir,
+                android_mirror_dir,
+                line,
+                ..
+            }) => Some(DiagWriteCmd::Clear {
+                primary_dir,
+                android_mirror_dir,
+                line,
+            }),
+            _ => None,
+        }
     };
-    inner.recent_lines.clear();
-    inner.sticky_alerts.clear();
-    inner.last_dedup = None;
-    for dir in std::iter::once(&inner.primary_dir).chain(inner.android_mirror_dir.iter()) {
-        let _ = fs::remove_file(dir.join(ACTIVE_LOG_NAME));
-        let _ = fs::remove_file(dir.join(ROTATED_LOG_NAME));
+    if let Some(cmd) = clear_cmd {
+        enqueue_diag_cmd(cmd);
     }
-    emit_formatted_line(&mut inner, DiagLevel::Info, "diag.gc", "diagnostic logs cleared by user");
+    mirror_to_android_logcat(DiagLevel::Info, "diag.gc", clear_msg);
 }
 
 // ======================= Zero-Dependency tracing::Subscriber Bridge =======================
