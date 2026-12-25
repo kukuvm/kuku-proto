@@ -2830,6 +2830,246 @@ pub enum SignalEnvelope {
     },
 }
 
+// ==================== Authenticator TOTP 2FA DTOs (Issue #39 / docs/30) ====================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MfaChallengeResponse {
+    pub mfa_required: bool,
+    pub mfa_methods: Vec<String>,
+    pub mfa_challenge_token: String,
+    pub expires_in_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_email_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CloudLoginOrMfaResponse {
+    MfaRequired(MfaChallengeResponse),
+    Authenticated(Box<CloudLoginResponse>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpStatusResponse {
+    pub totp_enabled: bool,
+    #[serde(default)]
+    pub pending_setup: bool,
+    #[serde(default)]
+    pub recovery_codes_remaining: usize,
+    #[serde(default)]
+    pub piv_key_count: usize,
+    #[serde(default)]
+    pub require_totp_even_with_piv: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TotpSetupRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piv_step_up_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpSetupResponse {
+    pub secret_base32: String,
+    pub otpauth_uri: String,
+    #[serde(default)]
+    pub algorithm: String,
+    #[serde(default)]
+    pub digits: u8,
+    #[serde(default)]
+    pub period: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpConfirmRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpConfirmResponse {
+    pub totp_enabled: bool,
+    pub recovery_codes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TotpVerifyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mfa_challenge_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpStepUpVerifyResponse {
+    pub verified: bool,
+    pub method: String,
+    pub step_up_token: String,
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TotpDisableRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piv_step_up_token: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpRegenerateRecoveryRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpRecoveryCodesResponse {
+    pub recovery_codes: Vec<String>,
+    pub recovery_codes_remaining: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpPolicyRequest {
+    pub require_totp_even_with_piv: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TotpPolicyResponse {
+    pub require_totp_even_with_piv: bool,
+}
+
+// ============================================================================
+// Touch Virtual Key Mapping Cloud Library, Roaming & Short Share Codes (`docs/36`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudKeymapPlanSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub game_tag: String,
+    #[serde(default)]
+    pub target_os: String,
+    #[serde(default)]
+    pub is_official: bool,
+    #[serde(default)]
+    pub is_recommended: bool,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub control_count: u32,
+    #[serde(default)]
+    pub download_count: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudKeymapPlanDetail {
+    #[serde(flatten)]
+    pub summary: CloudKeymapPlanSummary,
+    pub plan_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CloudKeymapPlanListResponse {
+    #[serde(default)]
+    pub items: Vec<CloudKeymapPlanSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudKeymapPlanUpsertRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub game_tag: String,
+    #[serde(default)]
+    pub target_os: String,
+    #[serde(default)]
+    pub control_count: u32,
+    pub plan_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CloudKeymapShareRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudKeymapShareResponse {
+    pub share_code: String,
+    pub plan_name: String,
+    pub control_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudKeymapImportRequest {
+    pub share_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudKeymapImportResponse {
+    pub share_code: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    pub plan_json: String,
+    #[serde(default)]
+    pub author_hint: String,
+    #[serde(default)]
+    pub import_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminOfficialKeymapUpsertRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub game_tag: String,
+    #[serde(default)]
+    pub target_os: String,
+    #[serde(default)]
+    pub is_recommended: bool,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
+    pub control_count: u32,
+    pub plan_json: String,
+}
+
 #[cfg(test)]
 mod self_hosted_relay_schema_tests {
     use super::*;
@@ -3114,244 +3354,4 @@ mod self_hosted_relay_schema_tests {
             );
         }
     }
-}
-
-// ==================== Authenticator TOTP 2FA DTOs (Issue #39 / docs/30) ====================
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MfaChallengeResponse {
-    pub mfa_required: bool,
-    pub mfa_methods: Vec<String>,
-    pub mfa_challenge_token: String,
-    pub expires_in_secs: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_email_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum CloudLoginOrMfaResponse {
-    MfaRequired(MfaChallengeResponse),
-    Authenticated(Box<CloudLoginResponse>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpStatusResponse {
-    pub totp_enabled: bool,
-    #[serde(default)]
-    pub pending_setup: bool,
-    #[serde(default)]
-    pub recovery_codes_remaining: usize,
-    #[serde(default)]
-    pub piv_key_count: usize,
-    #[serde(default)]
-    pub require_totp_even_with_piv: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct TotpSetupRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub piv_step_up_token: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpSetupResponse {
-    pub secret_base32: String,
-    pub otpauth_uri: String,
-    #[serde(default)]
-    pub algorithm: String,
-    #[serde(default)]
-    pub digits: u8,
-    #[serde(default)]
-    pub period: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpConfirmRequest {
-    pub code: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpConfirmResponse {
-    pub totp_enabled: bool,
-    pub recovery_codes: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct TotpVerifyRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mfa_challenge_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_code: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpStepUpVerifyResponse {
-    pub verified: bool,
-    pub method: String,
-    pub step_up_token: String,
-    pub expires_in_secs: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct TotpDisableRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recovery_code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub piv_step_up_token: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpRegenerateRecoveryRequest {
-    pub code: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpRecoveryCodesResponse {
-    pub recovery_codes: Vec<String>,
-    pub recovery_codes_remaining: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpPolicyRequest {
-    pub require_totp_even_with_piv: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TotpPolicyResponse {
-    pub require_totp_even_with_piv: bool,
-}
-
-// ============================================================================
-// Touch Virtual Key Mapping Cloud Library, Roaming & Short Share Codes (`docs/36`)
-// ============================================================================
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudKeymapPlanSummary {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub category: String,
-    #[serde(default)]
-    pub game_tag: String,
-    #[serde(default)]
-    pub target_os: String,
-    #[serde(default)]
-    pub is_official: bool,
-    #[serde(default)]
-    pub is_recommended: bool,
-    #[serde(default)]
-    pub sort_order: i32,
-    #[serde(default)]
-    pub control_count: u32,
-    #[serde(default)]
-    pub download_count: u64,
-    #[serde(default)]
-    pub updated_at_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudKeymapPlanDetail {
-    #[serde(flatten)]
-    pub summary: CloudKeymapPlanSummary,
-    pub plan_json: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct CloudKeymapPlanListResponse {
-    #[serde(default)]
-    pub items: Vec<CloudKeymapPlanSummary>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudKeymapPlanUpsertRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub category: String,
-    #[serde(default)]
-    pub game_tag: String,
-    #[serde(default)]
-    pub target_os: String,
-    #[serde(default)]
-    pub control_count: u32,
-    pub plan_json: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct CloudKeymapShareRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_json: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub category: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudKeymapShareResponse {
-    pub share_code: String,
-    pub plan_name: String,
-    pub control_count: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudKeymapImportRequest {
-    pub share_code: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudKeymapImportResponse {
-    pub share_code: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub category: String,
-    pub plan_json: String,
-    #[serde(default)]
-    pub author_hint: String,
-    #[serde(default)]
-    pub import_count: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminOfficialKeymapUpsertRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    #[serde(default)]
-    pub category: String,
-    #[serde(default)]
-    pub game_tag: String,
-    #[serde(default)]
-    pub target_os: String,
-    #[serde(default)]
-    pub is_recommended: bool,
-    #[serde(default)]
-    pub sort_order: i32,
-    #[serde(default)]
-    pub control_count: u32,
-    pub plan_json: String,
 }

@@ -1891,222 +1891,6 @@ impl KrpBinaryExtPacket {
     }
 }
 
-#[cfg(test)]
-mod telemetry_tests {
-    use super::*;
-
-    #[test]
-    fn qos_pipeline_telemetry_and_ack_flags_roundtrip() {
-        let telem = QosPipelineTelemetry {
-            flags: QOS_TELEMETRY_FLAG_FEC_ACTIVE | QOS_TELEMETRY_FLAG_STILL_MODE,
-            quality_tier: 2,
-            fec_group_size: 4,
-            capture_tenths_ms: 18,
-            encode_tenths_ms: 42,
-            pacer_tenths_ms: 9,
-            rtx_debt_kb: 16,
-        };
-        let bytes = telem.encode();
-        let decoded = QosPipelineTelemetry::decode(&bytes).expect("decode telemetry");
-        assert_eq!(decoded, telem);
-        assert!(decoded.fec_active());
-        assert!(!decoded.is_degraded());
-        assert!(decoded.is_still_mode());
-
-        let ack = VideoFrameAck {
-            acked_seq: 99,
-            flags: VIDEO_ACK_FLAG_UDP_LOSS_HINT
-                | VIDEO_ACK_FLAG_FEC_RECOVERED
-                | VIDEO_ACK_FLAG_DEMOTE_UDP,
-            render_delay_ms: 5,
-            rx_kbps_div8: 500,
-            jitter_ms: 11,
-        };
-        let ack_dec = VideoFrameAck::decode(&ack.encode_auto()).expect("decode ack");
-        assert!(!ack_dec.requests_keyframe());
-        assert!(ack_dec.has_udp_loss_hint());
-        assert!(ack_dec.has_fec_recovered());
-        assert!(ack_dec.requests_udp_demote());
-
-        let ack_short = VideoFrameAck {
-            acked_seq: 100,
-            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME
-                | VIDEO_ACK_FLAG_UDP_LOSS_HINT
-                | VIDEO_ACK_FLAG_DEMOTE_UDP,
-            render_delay_ms: 0,
-            ..Default::default()
-        };
-        let ack_short_dec =
-            VideoFrameAck::decode(&ack_short.encode()).expect("decode 8-byte ack");
-        assert!(ack_short_dec.requests_keyframe());
-        assert!(ack_short_dec.has_udp_loss_hint());
-        assert!(ack_short_dec.requests_udp_demote());
-    }
-
-    #[test]
-    fn terminal_and_input_ack_wire_frames_roundtrip_exact_bytes() {
-        let in_ack = InputAckPacket {
-            action_seq: 1042,
-            status: InputAckStatus::Acked,
-            native_tenths_ms: 15,
-        };
-        assert_eq!(InputAckPacket::decode(&in_ack.encode()).unwrap(), in_ack);
-
-        // Partial multi-byte UTF-8 sequence (2 of 3 bytes of '远') must pass untouched!
-        let partial_utf8 = &[0x1b, b'[', b'3', b'2', b'm', 0xE8, 0xBF];
-        let data_frame = encode_term_data(7, 128_000, partial_utf8);
-        let (tnum, off, raw) = decode_term_data(&data_frame).unwrap();
-        assert_eq!(tnum, 7);
-        assert_eq!(off, 128_000);
-        assert_eq!(raw, partial_utf8);
-
-        let rsz = TermResizePacket {
-            term_num: 7,
-            cols: 132,
-            rows: 42,
-            pixel_width: 1056,
-            pixel_height: 756,
-        };
-        assert_eq!(TermResizePacket::decode(&rsz.encode()).unwrap(), rsz);
-
-        let tack = TermAckPacket {
-            term_num: 7,
-            consumed_offset: 262_144,
-            window_bytes: DEFAULT_TERM_WINDOW_BYTES,
-        };
-        assert_eq!(TermAckPacket::decode(&tack.encode()).unwrap(), tack);
-
-        let tsig = TermSignalPacket {
-            term_num: 7,
-            signal: TermSignalCode::from_name("SIGINT").unwrap(),
-        };
-        assert_eq!(TermSignalPacket::decode(&tsig.encode()).unwrap(), tsig);
-    }
-
-    #[test]
-    fn tcp_tunnel_wire_frames_roundtrip_exact_bytes() {
-        let payload = b"SSH-2.0-OpenSSH_9.6\r\n";
-        let frame = encode_tunnel_data(42_001, payload);
-        let (sid, body) = decode_tunnel_data(&frame).unwrap();
-        assert_eq!(sid, 42_001);
-        assert_eq!(body, payload);
-
-        let ack = TunnelAckPacket {
-            stream_id: 42_001,
-            credit_bytes: DEFAULT_TUNNEL_WINDOW_BYTES,
-        };
-        assert_eq!(TunnelAckPacket::decode(&ack.encode()).unwrap(), ack);
-
-        let eof_pkt = TunnelClosePacket::eof(42_001);
-        let dec_eof = TunnelClosePacket::decode(&eof_pkt.encode()).unwrap();
-        assert_eq!(dec_eof, eof_pkt);
-        assert!(dec_eof.is_eof());
-        assert!(!dec_eof.is_reset());
-
-        let rst_pkt = TunnelClosePacket::reset(42_001);
-        let dec_rst = TunnelClosePacket::decode(&rst_pkt.encode()).unwrap();
-        assert_eq!(dec_rst, rst_pkt);
-        assert!(dec_rst.is_reset());
-    }
-
-    #[test]
-    fn ima_adpcm_stereo_audio_frame_roundtrip_and_silence_gate() {
-        let mut enc = ImaAdpcmStereoEncoder::new(24_000);
-        // Pure digital silence after 2 comfort frames returns None (0 KB/s idle audio!)
-        let silence = vec![0i16; 480 * 2];
-        assert!(enc.encode_frame(&silence).is_some());
-        assert!(enc.encode_frame(&silence).is_some());
-        assert!(enc.encode_frame(&silence).is_none());
-
-        // 440Hz + 880Hz stereo test wave
-        let mut pcm = Vec::with_capacity(480 * 2);
-        for i in 0..480 {
-            let t = i as f32 / 24_000.0;
-            let l = ((t * 440.0 * core::f32::consts::TAU).sin() * 14_000.0) as i16;
-            let r = ((t * 880.0 * core::f32::consts::TAU).cos() * 12_000.0) as i16;
-            pcm.push(l);
-            pcm.push(r);
-        }
-        let pkt = enc.encode_frame(&pcm).expect("non-silent frame must encode");
-        assert_eq!(pkt[0], OP_AUDIO_FRAME);
-        assert_eq!(pkt.len(), AUDIO_HEADER_LEN + 8 + 480);
-
-        let (hdr, decoded) = decode_audio_frame_to_interleaved_i16(&pkt).expect("decode audio");
-        assert_eq!(hdr.sample_rate_hz, 24_000);
-        assert_eq!(hdr.channels, 2);
-        assert_eq!(hdr.samples_per_channel, 480);
-        assert_eq!(decoded.len(), pcm.len());
-
-        let mse: f64 = pcm
-            .iter()
-            .zip(decoded.iter())
-            .map(|(&a, &b)| {
-                let d = f64::from(a) - f64::from(b);
-                d * d
-            })
-            .sum::<f64>()
-            / (pcm.len() as f64);
-        assert!(mse.sqrt() < 950.0, "IMA-ADPCM stereo RMSE too high: {}", mse.sqrt());
-    }
-
-    #[test]
-    fn ima_adpcm_mono_uplink_roundtrip_dtx_and_header_validation() {
-        let mut enc = ImaAdpcmMonoEncoder::new(16_000);
-        let silence = vec![0i16; 320];
-        let c1 = enc.encode_frame(&silence).expect("first comfort frame");
-        let h1 = AudioUplinkHeader::decode(&c1).expect("decode comfort hdr");
-        assert_ne!(h1.flags & AUDIO_UPLINK_FLAG_DTX, 0);
-        assert!(enc.encode_frame(&silence).is_some());
-        assert!(enc.encode_frame(&silence).is_none(), "DTX must suppress sustained silence");
-
-        // Low-level noise below silence threshold also stays gated
-        let noise = vec![12i16; 320];
-        assert!(enc.encode_frame(&noise).is_none());
-
-        // 440Hz mono speech test wave (20ms @ 16kHz = 320 samples).
-        // Warm up 1 frame so the ADPCM step adapts from cold start (idx=0).
-        let mut pcm = Vec::with_capacity(320);
-        for i in 0..320 {
-            let t = i as f32 / 16_000.0;
-            pcm.push(((t * 440.0 * core::f32::consts::TAU).sin() * 14_000.0) as i16);
-        }
-        let _warmup = enc
-            .encode_frame_with_flags(&pcm, AUDIO_UPLINK_FLAG_PTT)
-            .expect("warmup voiced frame must encode");
-        let pkt = enc
-            .encode_frame_with_flags(&pcm, AUDIO_UPLINK_FLAG_PTT)
-            .expect("voiced frame must encode");
-        assert_eq!(pkt[0], OP_AUDIO_UPLINK_FRAME);
-        assert_eq!(pkt.len(), AUDIO_UPLINK_HEADER_LEN + 4 + 160);
-
-        let (hdr, decoded) =
-            decode_audio_uplink_frame_to_mono_i16(&pkt).expect("decode mono uplink");
-        assert_eq!(hdr.codec, AUDIO_CODEC_IMA_ADPCM_MONO);
-        assert_eq!(hdr.channels, 1);
-        assert_eq!(hdr.sample_rate_hz, 16_000);
-        assert_eq!(hdr.samples_per_channel, 320);
-        assert_ne!(hdr.flags & AUDIO_UPLINK_FLAG_PTT, 0);
-        assert_eq!(hdr.flags & AUDIO_UPLINK_FLAG_DTX, 0);
-        assert_eq!(decoded.len(), pcm.len());
-
-        let mse: f64 = pcm
-            .iter()
-            .zip(decoded.iter())
-            .map(|(&a, &b)| {
-                let d = f64::from(a) - f64::from(b);
-                d * d
-            })
-            .sum::<f64>()
-            / (pcm.len() as f64);
-        assert!(mse.sqrt() < 950.0, "IMA-ADPCM mono RMSE too high: {}", mse.sqrt());
-
-        // Stereo channel count must be rejected for uplink frames
-        let mut bad = pkt.clone();
-        bad[2] = 2;
-        assert!(AudioUplinkHeader::decode(&bad).is_err());
-    }
-}
-
 pub const AUDIO_CODEC_PCM16_LE: u8 = 0;
 pub const AUDIO_CODEC_IMA_ADPCM_STEREO: u8 = 1;
 /// Opus mono voice frame (48 kHz / 16 kHz, 20 ms, DTX + in-band FEC, `docs/29` §3.3).
@@ -2574,6 +2358,222 @@ pub fn decode_audio_uplink_frame_to_mono_i16(
         other => Err(KrpError::InvalidWirePacket(format!(
             "unsupported mono uplink audio codec {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod telemetry_tests {
+    use super::*;
+
+    #[test]
+    fn qos_pipeline_telemetry_and_ack_flags_roundtrip() {
+        let telem = QosPipelineTelemetry {
+            flags: QOS_TELEMETRY_FLAG_FEC_ACTIVE | QOS_TELEMETRY_FLAG_STILL_MODE,
+            quality_tier: 2,
+            fec_group_size: 4,
+            capture_tenths_ms: 18,
+            encode_tenths_ms: 42,
+            pacer_tenths_ms: 9,
+            rtx_debt_kb: 16,
+        };
+        let bytes = telem.encode();
+        let decoded = QosPipelineTelemetry::decode(&bytes).expect("decode telemetry");
+        assert_eq!(decoded, telem);
+        assert!(decoded.fec_active());
+        assert!(!decoded.is_degraded());
+        assert!(decoded.is_still_mode());
+
+        let ack = VideoFrameAck {
+            acked_seq: 99,
+            flags: VIDEO_ACK_FLAG_UDP_LOSS_HINT
+                | VIDEO_ACK_FLAG_FEC_RECOVERED
+                | VIDEO_ACK_FLAG_DEMOTE_UDP,
+            render_delay_ms: 5,
+            rx_kbps_div8: 500,
+            jitter_ms: 11,
+        };
+        let ack_dec = VideoFrameAck::decode(&ack.encode_auto()).expect("decode ack");
+        assert!(!ack_dec.requests_keyframe());
+        assert!(ack_dec.has_udp_loss_hint());
+        assert!(ack_dec.has_fec_recovered());
+        assert!(ack_dec.requests_udp_demote());
+
+        let ack_short = VideoFrameAck {
+            acked_seq: 100,
+            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME
+                | VIDEO_ACK_FLAG_UDP_LOSS_HINT
+                | VIDEO_ACK_FLAG_DEMOTE_UDP,
+            render_delay_ms: 0,
+            ..Default::default()
+        };
+        let ack_short_dec =
+            VideoFrameAck::decode(&ack_short.encode()).expect("decode 8-byte ack");
+        assert!(ack_short_dec.requests_keyframe());
+        assert!(ack_short_dec.has_udp_loss_hint());
+        assert!(ack_short_dec.requests_udp_demote());
+    }
+
+    #[test]
+    fn terminal_and_input_ack_wire_frames_roundtrip_exact_bytes() {
+        let in_ack = InputAckPacket {
+            action_seq: 1042,
+            status: InputAckStatus::Acked,
+            native_tenths_ms: 15,
+        };
+        assert_eq!(InputAckPacket::decode(&in_ack.encode()).unwrap(), in_ack);
+
+        // Partial multi-byte UTF-8 sequence (2 of 3 bytes of '远') must pass untouched!
+        let partial_utf8 = &[0x1b, b'[', b'3', b'2', b'm', 0xE8, 0xBF];
+        let data_frame = encode_term_data(7, 128_000, partial_utf8);
+        let (tnum, off, raw) = decode_term_data(&data_frame).unwrap();
+        assert_eq!(tnum, 7);
+        assert_eq!(off, 128_000);
+        assert_eq!(raw, partial_utf8);
+
+        let rsz = TermResizePacket {
+            term_num: 7,
+            cols: 132,
+            rows: 42,
+            pixel_width: 1056,
+            pixel_height: 756,
+        };
+        assert_eq!(TermResizePacket::decode(&rsz.encode()).unwrap(), rsz);
+
+        let tack = TermAckPacket {
+            term_num: 7,
+            consumed_offset: 262_144,
+            window_bytes: DEFAULT_TERM_WINDOW_BYTES,
+        };
+        assert_eq!(TermAckPacket::decode(&tack.encode()).unwrap(), tack);
+
+        let tsig = TermSignalPacket {
+            term_num: 7,
+            signal: TermSignalCode::from_name("SIGINT").unwrap(),
+        };
+        assert_eq!(TermSignalPacket::decode(&tsig.encode()).unwrap(), tsig);
+    }
+
+    #[test]
+    fn tcp_tunnel_wire_frames_roundtrip_exact_bytes() {
+        let payload = b"SSH-2.0-OpenSSH_9.6\r\n";
+        let frame = encode_tunnel_data(42_001, payload);
+        let (sid, body) = decode_tunnel_data(&frame).unwrap();
+        assert_eq!(sid, 42_001);
+        assert_eq!(body, payload);
+
+        let ack = TunnelAckPacket {
+            stream_id: 42_001,
+            credit_bytes: DEFAULT_TUNNEL_WINDOW_BYTES,
+        };
+        assert_eq!(TunnelAckPacket::decode(&ack.encode()).unwrap(), ack);
+
+        let eof_pkt = TunnelClosePacket::eof(42_001);
+        let dec_eof = TunnelClosePacket::decode(&eof_pkt.encode()).unwrap();
+        assert_eq!(dec_eof, eof_pkt);
+        assert!(dec_eof.is_eof());
+        assert!(!dec_eof.is_reset());
+
+        let rst_pkt = TunnelClosePacket::reset(42_001);
+        let dec_rst = TunnelClosePacket::decode(&rst_pkt.encode()).unwrap();
+        assert_eq!(dec_rst, rst_pkt);
+        assert!(dec_rst.is_reset());
+    }
+
+    #[test]
+    fn ima_adpcm_stereo_audio_frame_roundtrip_and_silence_gate() {
+        let mut enc = ImaAdpcmStereoEncoder::new(24_000);
+        // Pure digital silence after 2 comfort frames returns None (0 KB/s idle audio!)
+        let silence = vec![0i16; 480 * 2];
+        assert!(enc.encode_frame(&silence).is_some());
+        assert!(enc.encode_frame(&silence).is_some());
+        assert!(enc.encode_frame(&silence).is_none());
+
+        // 440Hz + 880Hz stereo test wave
+        let mut pcm = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let t = i as f32 / 24_000.0;
+            let l = ((t * 440.0 * core::f32::consts::TAU).sin() * 14_000.0) as i16;
+            let r = ((t * 880.0 * core::f32::consts::TAU).cos() * 12_000.0) as i16;
+            pcm.push(l);
+            pcm.push(r);
+        }
+        let pkt = enc.encode_frame(&pcm).expect("non-silent frame must encode");
+        assert_eq!(pkt[0], OP_AUDIO_FRAME);
+        assert_eq!(pkt.len(), AUDIO_HEADER_LEN + 8 + 480);
+
+        let (hdr, decoded) = decode_audio_frame_to_interleaved_i16(&pkt).expect("decode audio");
+        assert_eq!(hdr.sample_rate_hz, 24_000);
+        assert_eq!(hdr.channels, 2);
+        assert_eq!(hdr.samples_per_channel, 480);
+        assert_eq!(decoded.len(), pcm.len());
+
+        let mse: f64 = pcm
+            .iter()
+            .zip(decoded.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (pcm.len() as f64);
+        assert!(mse.sqrt() < 950.0, "IMA-ADPCM stereo RMSE too high: {}", mse.sqrt());
+    }
+
+    #[test]
+    fn ima_adpcm_mono_uplink_roundtrip_dtx_and_header_validation() {
+        let mut enc = ImaAdpcmMonoEncoder::new(16_000);
+        let silence = vec![0i16; 320];
+        let c1 = enc.encode_frame(&silence).expect("first comfort frame");
+        let h1 = AudioUplinkHeader::decode(&c1).expect("decode comfort hdr");
+        assert_ne!(h1.flags & AUDIO_UPLINK_FLAG_DTX, 0);
+        assert!(enc.encode_frame(&silence).is_some());
+        assert!(enc.encode_frame(&silence).is_none(), "DTX must suppress sustained silence");
+
+        // Low-level noise below silence threshold also stays gated
+        let noise = vec![12i16; 320];
+        assert!(enc.encode_frame(&noise).is_none());
+
+        // 440Hz mono speech test wave (20ms @ 16kHz = 320 samples).
+        // Warm up 1 frame so the ADPCM step adapts from cold start (idx=0).
+        let mut pcm = Vec::with_capacity(320);
+        for i in 0..320 {
+            let t = i as f32 / 16_000.0;
+            pcm.push(((t * 440.0 * core::f32::consts::TAU).sin() * 14_000.0) as i16);
+        }
+        let _warmup = enc
+            .encode_frame_with_flags(&pcm, AUDIO_UPLINK_FLAG_PTT)
+            .expect("warmup voiced frame must encode");
+        let pkt = enc
+            .encode_frame_with_flags(&pcm, AUDIO_UPLINK_FLAG_PTT)
+            .expect("voiced frame must encode");
+        assert_eq!(pkt[0], OP_AUDIO_UPLINK_FRAME);
+        assert_eq!(pkt.len(), AUDIO_UPLINK_HEADER_LEN + 4 + 160);
+
+        let (hdr, decoded) =
+            decode_audio_uplink_frame_to_mono_i16(&pkt).expect("decode mono uplink");
+        assert_eq!(hdr.codec, AUDIO_CODEC_IMA_ADPCM_MONO);
+        assert_eq!(hdr.channels, 1);
+        assert_eq!(hdr.sample_rate_hz, 16_000);
+        assert_eq!(hdr.samples_per_channel, 320);
+        assert_ne!(hdr.flags & AUDIO_UPLINK_FLAG_PTT, 0);
+        assert_eq!(hdr.flags & AUDIO_UPLINK_FLAG_DTX, 0);
+        assert_eq!(decoded.len(), pcm.len());
+
+        let mse: f64 = pcm
+            .iter()
+            .zip(decoded.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            / (pcm.len() as f64);
+        assert!(mse.sqrt() < 950.0, "IMA-ADPCM mono RMSE too high: {}", mse.sqrt());
+
+        // Stereo channel count must be rejected for uplink frames
+        let mut bad = pkt.clone();
+        bad[2] = 2;
+        assert!(AudioUplinkHeader::decode(&bad).is_err());
     }
 }
 
