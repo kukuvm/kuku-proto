@@ -9,8 +9,8 @@
 //!   breadcrumb preservation, and clean-exit vs abnormal-exit guardrails.
 
 use kuku_proto::crash::{
-    AnonymousCrashReportRequest, compute_crash_fingerprint, load_pending_crash_report,
-    scrub_crash_text,
+    AnonymousCrashReportRequest, CapturedPanicRecord, compute_crash_fingerprint,
+    load_pending_crash_report, scrub_crash_text, write_panic_record_preserving_first,
 };
 use kuku_proto::diag::{scrub_diagnostic_local_text, scrub_diagnostic_upload_text};
 use kuku_proto::key_chord::{
@@ -204,5 +204,66 @@ fn bug_cr_05_06_17_19_20_gpu_driver_seh_and_sigsegv_fingerprints_and_clean_exit_
         load_pending_crash_report(None, &tmp).is_none(),
         "clean crash_guard directory must never fabricate an abnormal_exit report"
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn bug_cr_11_first_panic_record_is_preserved_when_secondary_panic_fires() {
+    let tmp = std::env::temp_dir().join(format!(
+        "kuku-proto-first-panic-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let crash_dir = tmp.join("crash_guard");
+    std::fs::create_dir_all(&crash_dir).unwrap();
+
+    // Use a dead PID distinct from our current PID so `load_pending_crash_report` also recovers it.
+    let dead_pid = std::process::id().wrapping_add(50_000).max(1);
+    let panic_path = crash_dir.join(format!("crash_{dead_pid}.json"));
+
+    let first_panic = CapturedPanicRecord {
+        crash_kind: "rust_panic".into(),
+        signal_or_code: Some("panic!".into()),
+        error_summary: "root cause panic inside nested callback".into(),
+        location: Some("kuku-remote/src-tauri/src/commands.rs:12890:9".into()),
+        backtrace_scrubbed: Some("frame0: root_cause_fn\nframe1: caller_fn".into()),
+        uptime_secs: 15,
+        occurred_at_ms: 1_766_900_000_000,
+    };
+    let secondary_panic = CapturedPanicRecord {
+        crash_kind: "rust_panic".into(),
+        signal_or_code: Some("panic!".into()),
+        error_summary: "AppState previously failed a state transition".into(),
+        location: Some("tao-0.37.3/src/platform_impl/ios/app_state.rs:181:15".into()),
+        backtrace_scrubbed: Some("frame0: tao::app_state::handle_wakeup_transition".into()),
+        uptime_secs: 16,
+        occurred_at_ms: 1_766_900_001_000,
+    };
+
+    assert!(
+        write_panic_record_preserving_first(&panic_path, &first_panic)
+            .expect("write first panic"),
+        "first panic must create crash_<pid>.json and return Ok(true)"
+    );
+    assert!(
+        !write_panic_record_preserving_first(&panic_path, &secondary_panic)
+            .expect("preserve first panic on secondary panic"),
+        "secondary panic for the same PID must return Ok(false) and leave crash_<pid>.json untouched"
+    );
+
+    let on_disk: CapturedPanicRecord =
+        serde_json::from_slice(&std::fs::read(&panic_path).expect("read panic file"))
+            .expect("parse panic record");
+    assert_eq!(on_disk.location, first_panic.location);
+    assert_eq!(on_disk.error_summary, first_panic.error_summary);
+    assert_eq!(on_disk.backtrace_scrubbed, first_panic.backtrace_scrubbed);
+    assert_eq!(on_disk.occurred_at_ms, first_panic.occurred_at_ms);
+
+    let recovered =
+        load_pending_crash_report(None, &tmp).expect("load_pending_crash_report must recover Panic #1");
+    assert_eq!(recovered.location, first_panic.location);
+    assert_eq!(recovered.error_summary, first_panic.error_summary);
+    assert_eq!(recovered.backtrace_scrubbed, first_panic.backtrace_scrubbed);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

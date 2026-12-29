@@ -490,15 +490,44 @@ struct ActiveSessionMarker {
     breadcrumbs: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CapturedPanicRecord {
-    crash_kind: String,
-    signal_or_code: Option<String>,
-    error_summary: String,
-    location: Option<String>,
-    backtrace_scrubbed: Option<String>,
-    uptime_secs: u64,
-    occurred_at_ms: u64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedPanicRecord {
+    pub crash_kind: String,
+    pub signal_or_code: Option<String>,
+    pub error_summary: String,
+    pub location: Option<String>,
+    pub backtrace_scrubbed: Option<String>,
+    pub uptime_secs: u64,
+    pub occurred_at_ms: u64,
+}
+
+/// Atomically persists the first panic record for a PID (`crash_<pid>.json`) using
+/// `OpenOptions::create_new(true)`, so any secondary/cascading panic in the same process
+/// (e.g. a follow-on `tao` iOS RunLoop `AppState` panic triggered after Panic #1) NEVER
+/// overwrites the root-cause `location`, `error_summary`, or `backtrace_scrubbed`.
+///
+/// Returns `Ok(true)` if this call created and wrote the first panic record, or `Ok(false)`
+/// if an earlier panic record already existed and was preserved untouched.
+pub fn write_panic_record_preserving_first(
+    panic_path: &Path,
+    rec: &CapturedPanicRecord,
+) -> std::io::Result<bool> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(rec)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(panic_path)
+    {
+        Ok(mut f) => {
+            f.write_all(&bytes)?;
+            let _ = f.flush();
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(err),
+    }
 }
 
 struct InProcessGuardState {
@@ -688,9 +717,7 @@ pub fn init_in_process_crash_hooks(product: &str, app_version: &str, data_dir: &
                 occurred_at_ms: now_ms(),
             };
             let panic_path = st.crash_dir.join(format!("crash_{}.json", st.pid));
-            if let Ok(bytes) = serde_json::to_vec(&rec) {
-                let _ = fs::write(&panic_path, bytes);
-            }
+            let _ = write_panic_record_preserving_first(&panic_path, &rec);
         }
         prev_hook(panic_info);
     }));
