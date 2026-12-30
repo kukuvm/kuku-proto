@@ -84,6 +84,13 @@ pub const EXT_ID_GFX_CURSOR_BITMAP_V1: u16 = 0x0103;
 /// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for KuKu-GFX v2 tile patch batches
 /// (horizontal dedup runs + optional outer LZ4 raw block compression across batch items).
 pub const EXT_ID_GFX_TILE_PATCH_BATCH_V2: u16 = 0x0104;
+/// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for end-to-end E2EE keepalive ping
+/// (`KeepalivePingFrame`: `[sent_mono_ms: u64 LE]`), traversing TCP relays to measure true
+/// end-to-end Controller <-> Host RTT and refresh Host `last_inbound_at` (`Issue #132`).
+pub const EXT_ID_KEEPALIVE_PING_V1: u16 = 0x0205;
+/// Binary extension ID (`OP_EXT_ENVELOPE = 0x70`) for end-to-end E2EE keepalive pong
+/// (`KeepalivePongFrame`: `[sent_mono_ms: u64 LE]`), echoed verbatim by the Host (`Issue #132`).
+pub const EXT_ID_KEEPALIVE_PONG_V1: u16 = 0x0206;
 /// Flag bit in `TilePatchBatchV2` header signaling that the batch body is LZ4 raw-block compressed.
 pub const TILE_PATCH_BATCH_V2_FLAG_LZ4: u8 = 0x01;
 /// Flag bit in `TilePatchBatchV2` header signaling cross-frame 1024-slot history cache refs (`0x7800..=0x7BFF`).
@@ -1895,6 +1902,68 @@ impl KrpBinaryExtPacket {
     }
 }
 
+/// Compact 8-byte end-to-end E2EE keepalive ping payload (`ext_id = EXT_ID_KEEPALIVE_PING_V1`).
+/// Uses `flags = 0` (optional extension) so older hosts (`<= 0.1.9.057`) safely ignore it while
+/// still refreshing their inbound liveness timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepalivePingFrame {
+    pub sent_mono_ms: u64,
+}
+
+impl KeepalivePingFrame {
+    pub fn encode_ext_packet(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(EXT_ENVELOPE_HEADER_LEN + 8);
+        out.push(OP_EXT_ENVELOPE);
+        out.push(0);
+        out.extend_from_slice(&EXT_ID_KEEPALIVE_PING_V1.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&self.sent_mono_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, KrpError> {
+        let raw: [u8; 8] = payload
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                KrpError::InvalidWirePacket("truncated KeepalivePingFrame payload".into())
+            })?;
+        Ok(Self {
+            sent_mono_ms: u64::from_le_bytes(raw),
+        })
+    }
+}
+
+/// Compact 8-byte end-to-end E2EE keepalive pong payload (`ext_id = EXT_ID_KEEPALIVE_PONG_V1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepalivePongFrame {
+    pub sent_mono_ms: u64,
+}
+
+impl KeepalivePongFrame {
+    pub fn encode_ext_packet(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(EXT_ENVELOPE_HEADER_LEN + 8);
+        out.push(OP_EXT_ENVELOPE);
+        out.push(0);
+        out.extend_from_slice(&EXT_ID_KEEPALIVE_PONG_V1.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&self.sent_mono_ms.to_le_bytes());
+        out
+    }
+
+    pub fn decode_payload(payload: &[u8]) -> Result<Self, KrpError> {
+        let raw: [u8; 8] = payload
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| {
+                KrpError::InvalidWirePacket("truncated KeepalivePongFrame payload".into())
+            })?;
+        Ok(Self {
+            sent_mono_ms: u64::from_le_bytes(raw),
+        })
+    }
+}
+
 pub const AUDIO_CODEC_PCM16_LE: u8 = 0;
 pub const AUDIO_CODEC_IMA_ADPCM_STEREO: u8 = 1;
 /// Opus mono voice frame (48 kHz / 16 kHz, 20 ms, DTX + in-band FEC, `docs/29` §3.3).
@@ -2944,5 +3013,37 @@ mod wire_lock_flag_tests {
             cur
         );
         assert!(GfxCursorBitmapPacket::decode_payload(&cur_ext.payload[..8]).is_err());
+    }
+
+    #[test]
+    fn keepalive_ping_pong_ext_envelope_roundtrip_and_optional_flag() {
+        let ping = KeepalivePingFrame {
+            sent_mono_ms: 0x0123_4567_89AB_CDEF,
+        };
+        let ping_wire = ping.encode_ext_packet();
+        let ping_ext = KrpBinaryExtPacket::decode(&ping_wire).expect("decode ping ext");
+        assert_eq!(ping_ext.ext_id, EXT_ID_KEEPALIVE_PING_V1);
+        assert!(
+            !ping_ext.must_understand(),
+            "KeepalivePingFrame must be optional so legacy hosts safely ignore it"
+        );
+        assert_eq!(
+            KeepalivePingFrame::decode_payload(&ping_ext.payload).expect("decode ping payload"),
+            ping
+        );
+        assert!(KeepalivePingFrame::decode_payload(&ping_ext.payload[..7]).is_err());
+
+        let pong = KeepalivePongFrame {
+            sent_mono_ms: ping.sent_mono_ms,
+        };
+        let pong_wire = pong.encode_ext_packet();
+        let pong_ext = KrpBinaryExtPacket::decode(&pong_wire).expect("decode pong ext");
+        assert_eq!(pong_ext.ext_id, EXT_ID_KEEPALIVE_PONG_V1);
+        assert!(!pong_ext.must_understand());
+        assert_eq!(
+            KeepalivePongFrame::decode_payload(&pong_ext.payload).expect("decode pong payload"),
+            pong
+        );
+        assert!(KeepalivePongFrame::decode_payload(&pong_ext.payload[..4]).is_err());
     }
 }
