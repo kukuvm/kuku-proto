@@ -1243,6 +1243,124 @@ fn wait_for_parent_process(parent_pid: u32) -> Option<i32> {
     None
 }
 
+const WIN_VEH_SUPPRESSION_SLOTS: usize = 16;
+
+/// Lock-free, async-exception-safe table tracking Windows thread IDs currently inside a C
+/// `__try / __except` SEH trampoline (e.g. `nvenc_seh.c`).
+///
+/// First-chance `AddVectoredExceptionHandler` (`veh_crash_filter`) runs *before* frame-based
+/// `__try / __except`. Checking this zero-allocation atomic table prevents caught driver SEH
+/// faults from writing stale crash-signal files onto disk while leaving `SetUnhandledExceptionFilter`
+/// completely intact for genuine unhandled crashes (`crash_03befead`).
+struct VehSuppressionTable {
+    slots: [std::sync::atomic::AtomicU32; WIN_VEH_SUPPRESSION_SLOTS],
+    overflow: std::sync::atomic::AtomicU32,
+}
+
+impl VehSuppressionTable {
+    const fn new() -> Self {
+        Self {
+            slots: [const { std::sync::atomic::AtomicU32::new(0) }; WIN_VEH_SUPPRESSION_SLOTS],
+            overflow: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    #[allow(dead_code)]
+    fn enter_tid(&self, tid: u32) -> Option<usize> {
+        use std::sync::atomic::Ordering;
+        if tid == 0 {
+            return None;
+        }
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot
+                .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Some(idx);
+            }
+        }
+        self.overflow.fetch_add(1, Ordering::AcqRel);
+        Some(usize::MAX)
+    }
+
+    fn leave(&self, token: Option<usize>) {
+        use std::sync::atomic::Ordering;
+        match token {
+            Some(usize::MAX) => {
+                let mut cur = self.overflow.load(Ordering::Acquire);
+                while let Err(next) = self.overflow.compare_exchange_weak(
+                    cur,
+                    cur.saturating_sub(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    cur = next;
+                }
+            }
+            Some(idx) if idx < WIN_VEH_SUPPRESSION_SLOTS => {
+                self.slots[idx].store(0, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(dead_code)]
+    fn is_suppressed(&self, tid: u32) -> bool {
+        use std::sync::atomic::Ordering;
+        if tid == 0 {
+            return false;
+        }
+        if self.overflow.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        self.slots
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == tid)
+    }
+}
+
+static WIN_VEH_SUPPRESSION: VehSuppressionTable = VehSuppressionTable::new();
+
+/// RAII guard suppressing first-chance Windows VEH crash-file writes on the current thread while
+/// executing inside a guarded C `__try / __except` trampoline.
+///
+/// `!Send` by construction so the slot is always released on the same OS thread that acquired it.
+pub struct WinSehCrashSuppressionGuard {
+    token: Option<usize>,
+    _not_send: core::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for WinSehCrashSuppressionGuard {
+    fn drop(&mut self) {
+        WIN_VEH_SUPPRESSION.leave(self.token.take());
+    }
+}
+
+/// Suppresses first-chance `veh_crash_filter` signal-file emission on the current thread for the
+/// lifetime of the returned guard. No-op on non-Windows platforms.
+#[inline]
+pub fn enter_win_seh_suppression() -> WinSehCrashSuppressionGuard {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        let tid = unsafe { GetCurrentThreadId() };
+        WinSehCrashSuppressionGuard {
+            token: WIN_VEH_SUPPRESSION.enter_tid(tid),
+            _not_send: core::marker::PhantomData,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        WinSehCrashSuppressionGuard {
+            token: None,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 unsafe fn install_windows_seh_filter() {
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -1485,6 +1603,9 @@ unsafe fn install_windows_seh_filter() {
 
     unsafe extern "system" fn veh_crash_filter(info: *const ExceptionPointers) -> i32 {
         const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+        if WIN_VEH_SUPPRESSION.is_suppressed(unsafe { GetCurrentThreadId() }) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         let code = unsafe {
             if !info.is_null() && !(*info).exception_record.is_null() {
                 (*(*info).exception_record).exception_code
@@ -1702,5 +1823,57 @@ mod tests {
             clean,
             "cp /Users/<USER>/a /Users/<USER>/b && mv /home/<USER>/c /home/<USER>/d /home/<USER>/e auth=Bearer <REDACTED> bearer <REDACTED>"
         );
+    }
+
+    #[test]
+    fn win_veh_suppression_table_supports_reentrancy_isolation_and_overflow() {
+        let table = VehSuppressionTable::new();
+        assert!(!table.is_suppressed(0));
+        assert!(!table.is_suppressed(1001));
+        assert_eq!(table.enter_tid(0), None);
+
+        // Thread 1001 enters twice (re-entrant) while thread 2002 stays unsuppressed.
+        let g1 = table.enter_tid(1001);
+        let g2 = table.enter_tid(1001);
+        assert!(table.is_suppressed(1001));
+        assert!(!table.is_suppressed(2002));
+
+        // Leaving once must keep thread 1001 suppressed until the outer guard leaves.
+        table.leave(g2);
+        assert!(table.is_suppressed(1001));
+        table.leave(g1);
+        assert!(!table.is_suppressed(1001));
+
+        // Fill all 16 fixed slots + 2 overflow guards and verify full cleanup.
+        let mut guards = Vec::new();
+        for tid in 1..=(WIN_VEH_SUPPRESSION_SLOTS as u32 + 2) {
+            guards.push(table.enter_tid(tid));
+        }
+        assert!(table.is_suppressed(9999)); // overflow active
+        for g in guards {
+            table.leave(g);
+        }
+        assert!(!table.is_suppressed(9999));
+        assert!(!table.is_suppressed(1));
+
+        // Public RAII guard drops cleanly on all platforms.
+        let _raii = enter_win_seh_suppression();
+
+        // First-chance `veh_crash_filter` must check `WIN_VEH_SUPPRESSION` while unhandled
+        // `seh_crash_filter` (`SetUnhandledExceptionFilter`) must never be suppressed.
+        let crash_rs = include_str!("crash.rs");
+        let veh_fn = crash_rs
+            .split_once("unsafe extern \"system\" fn veh_crash_filter(")
+            .expect("veh_crash_filter")
+            .1
+            .split_once("unsafe extern \"system\" fn seh_crash_filter(")
+            .expect("seh_crash_filter");
+        assert!(veh_fn.0.contains("WIN_VEH_SUPPRESSION.is_suppressed("));
+        let seh_fn = veh_fn
+            .1
+            .split_once("SetUnhandledExceptionFilter")
+            .expect("SetUnhandledExceptionFilter")
+            .0;
+        assert!(!seh_fn.contains("WIN_VEH_SUPPRESSION"));
     }
 }

@@ -71,9 +71,10 @@ pub use cloud::{
 pub use crash::{
     AnonymousCrashReportRequest, AnonymousCrashReportResponse, CRASH_REPORT_API_PATH,
     CrashEnvironmentMetadata, DEFAULT_CRASH_REPORT_API_ORIGIN, LocalCrashPendingReport,
-    collect_local_environment_preview, compute_crash_fingerprint, init_in_process_crash_hooks,
-    load_pending_crash_report, mark_clean_process_exit, record_component_crash,
-    record_crash_breadcrumb, remove_pending_crash_report, scrub_crash_text,
+    WinSehCrashSuppressionGuard, collect_local_environment_preview, compute_crash_fingerprint,
+    enter_win_seh_suppression, init_in_process_crash_hooks, load_pending_crash_report,
+    mark_clean_process_exit, record_component_crash, record_crash_breadcrumb,
+    remove_pending_crash_report, scrub_crash_text,
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use crash::{run_crash_watchdog_blocking, spawn_detached_crash_watchdog};
