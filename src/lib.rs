@@ -135,7 +135,11 @@ pub use wire::{
     CURSOR_SHAPE_LEN, CursorShapeKind, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
     DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EXT_ENVELOPE_HEADER_LEN,
     EXT_ID_GFX_CURSOR_BITMAP_V1, EXT_ID_GFX_TILE_PATCH_BATCH_V1, EXT_ID_GFX_TILE_PATCH_BATCH_V2,
-    EXT_PACKET_FLAG_MUST_UNDERSTAND, GfxCursorBitmapPacket, HID_LOCK_FLAG_CAPS_ON,
+    EXT_PACKET_FLAG_MUST_UNDERSTAND, GAMEPAD_BTN_A, GAMEPAD_BTN_B, GAMEPAD_BTN_BACK,
+    GAMEPAD_BTN_DPAD_DOWN, GAMEPAD_BTN_DPAD_LEFT, GAMEPAD_BTN_DPAD_RIGHT, GAMEPAD_BTN_DPAD_UP,
+    GAMEPAD_BTN_GUIDE, GAMEPAD_BTN_L3, GAMEPAD_BTN_LB, GAMEPAD_BTN_LT, GAMEPAD_BTN_R3,
+    GAMEPAD_BTN_RB, GAMEPAD_BTN_RT, GAMEPAD_BTN_START, GAMEPAD_BTN_X, GAMEPAD_BTN_Y,
+    GfxCursorBitmapPacket, HID_LOCK_FLAG_CAPS_ON,
     HID_LOCK_FLAG_CAPS_SYNC, HID_LOCK_FLAG_NUM_ON, HID_LOCK_FLAG_NUM_SYNC,
     HYBRID_COLOR_FLAG_BYPASS_BRIDGE, HYBRID_COLOR_FLAG_FULL_RANGE, HYBRID_COLOR_SPACE_BT601,
     HYBRID_COLOR_SPACE_BT709, HYBRID_COLOR_SPACE_BT2020, HYBRID_VIDEO_PREFIX_HEADER_LEN,
@@ -461,6 +465,15 @@ pub struct InputCapabilities {
     pub cursor_shape_sync: bool,
     #[serde(default)]
     pub trackpad_gestures: bool,
+    /// Number of ready native virtual gamepad slots (`docs/31` §3.1; e.g. `4` on Windows ViGEmBus,
+    /// `1` on Linux `uinput`, `0` when no virtual controller driver is installed).
+    #[serde(default)]
+    pub virtual_gamepad_slots: u8,
+    /// Host gamepad backend state (`"vigem_x360"`, `"vigem_missing"`, `"uinput_x360"`,
+    /// `"uinput_unavailable"`, `"macos_desktop_fallback"`), explicitly advertised so controllers
+    /// can show actionable setup guidance rather than failing silently (`BUG-D09-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamepad_backend: Option<String>,
     #[serde(default, flatten, skip_serializing_if = "KrpExtBag::is_empty")]
     pub ext: KrpExtBag,
 }
@@ -737,6 +750,8 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: true,
+                virtual_gamepad_slots: 0,
+                gamepad_backend: None,
                 ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
@@ -805,6 +820,8 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: true,
+                virtual_gamepad_slots: 0,
+                gamepad_backend: None,
                 ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
@@ -871,6 +888,8 @@ impl TargetCapabilities {
                 relative_mouse: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
                 cursor_shape_sync: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
                 trackpad_gestures: !matches!(kind, RemoteNodeKind::LinuxDesktop) || max_hz > 0,
+                virtual_gamepad_slots: 0,
+                gamepad_backend: None,
                 ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
@@ -949,6 +968,8 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: false,
+                virtual_gamepad_slots: 0,
+                gamepad_backend: None,
                 ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
@@ -1017,6 +1038,8 @@ impl TargetCapabilities {
                 relative_mouse: false,
                 cursor_shape_sync: false,
                 trackpad_gestures: false,
+                virtual_gamepad_slots: 0,
+                gamepad_backend: None,
                 ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
@@ -1070,6 +1093,8 @@ impl TargetCapabilities {
                 relative_mouse: input_injection_granted,
                 cursor_shape_sync: input_injection_granted,
                 trackpad_gestures: input_injection_granted,
+                virtual_gamepad_slots: 0,
+                gamepad_backend: None,
                 ext: KrpExtBag::new(),
             },
             transfer: TransferCapabilities {
@@ -1883,6 +1908,13 @@ pub enum KrpRpcRequest {
         #[serde(default = "default_true")]
         include_crash_reports: bool,
     },
+    /// Prompts the controlled host to show a driver installation reminder for virtual gamepad
+    /// support (e.g. Windows ViGEmBus `docs/31`), allowing the host user (or the controller via
+    /// the remote desktop screen) to start the verified one-click download & install flow.
+    PromptGamepadDriverInstall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        controller_name: Option<String>,
+    },
     /// Universal forward-compatible RPC extension carrier over E2EE `ch-rpc`.
     KrpExtension {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2468,6 +2500,16 @@ pub enum KrpRpcMessage {
         host_arch: String,
         total_lines: u32,
         warn_error_count: u32,
+    },
+    /// Reply to [`KrpRpcRequest::PromptGamepadDriverInstall`] reporting whether the host is
+    /// already ready (`"already_installed"`), showed the install prompt (`"prompted"`), or does
+    /// not require a virtual gamepad driver (`"unsupported"`).
+    GamepadDriverInstallPromptResult {
+        status: String,
+        driver_ready: bool,
+        backend: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     /// Universal forward-compatible RPC reply / notification carrier over E2EE `ch-rpc`.
     KrpExtension {

@@ -18,6 +18,26 @@ pub const OP_INPUT_HID_KEY: u8 = 0x02;
 pub const OP_INPUT_NAV_ACTION: u8 = 0x03;
 pub const OP_INPUT_TEXT_COMMIT: u8 = 0x04;
 pub const OP_INPUT_GAMEPAD: u8 = 0x05;
+
+/// Standard W3C Gamepad button bitmask constants shared by `OP_INPUT_GAMEPAD` (`0x05`) across
+/// Android/iOS/Desktop controllers and Windows ViGEmBus / Linux uinput / macOS hosts (`docs/31`).
+pub const GAMEPAD_BTN_A: u32 = 1 << 0;
+pub const GAMEPAD_BTN_B: u32 = 1 << 1;
+pub const GAMEPAD_BTN_X: u32 = 1 << 2;
+pub const GAMEPAD_BTN_Y: u32 = 1 << 3;
+pub const GAMEPAD_BTN_LB: u32 = 1 << 4;
+pub const GAMEPAD_BTN_RB: u32 = 1 << 5;
+pub const GAMEPAD_BTN_LT: u32 = 1 << 6;
+pub const GAMEPAD_BTN_RT: u32 = 1 << 7;
+pub const GAMEPAD_BTN_BACK: u32 = 1 << 8;
+pub const GAMEPAD_BTN_START: u32 = 1 << 9;
+pub const GAMEPAD_BTN_L3: u32 = 1 << 10;
+pub const GAMEPAD_BTN_R3: u32 = 1 << 11;
+pub const GAMEPAD_BTN_DPAD_UP: u32 = 1 << 12;
+pub const GAMEPAD_BTN_DPAD_DOWN: u32 = 1 << 13;
+pub const GAMEPAD_BTN_DPAD_LEFT: u32 = 1 << 14;
+pub const GAMEPAD_BTN_DPAD_RIGHT: u32 = 1 << 15;
+pub const GAMEPAD_BTN_GUIDE: u32 = 1 << 16;
 /// Reserved for future Windows/macOS/Linux host remote desktop (`docs/08` §5.3).
 pub const OP_INPUT_POINTER_MOUSE: u8 = 0x06;
 /// Reserved for future Windows/macOS/Linux high-resolution pixel/line scroll.

@@ -17,6 +17,7 @@ use kuku_proto::key_chord::{
     HID_MOD_LALT, HID_MOD_LMETA, ParsedKeyAction, parse_key_chord,
 };
 use kuku_proto::wire::{KrpInputPacket, OP_INPUT_GAMEPAD};
+use kuku_proto::{InputCapabilities, KrpExtBag, KrpRpcMessage, KrpRpcRequest};
 
 #[test]
 fn bug_d10_01_utf8_chinese_and_emoji_scrubbing_never_panics_at_any_length() {
@@ -128,6 +129,67 @@ fn bug_d09_02_gamepad_wire_packet_roundtrips_all_axes_and_triggers() {
     assert_eq!(encoded[0], OP_INPUT_GAMEPAD);
     let decoded = KrpInputPacket::decode(&encoded).expect("decode gamepad packet");
     assert_eq!(decoded, pkt);
+
+    // Legacy `InputCapabilities` JSON without `virtual_gamepad_slots` / `gamepad_backend` must
+    // deserialize cleanly, while modern hosts explicitly advertise driver readiness (`BUG-D09-02`).
+    let legacy: InputCapabilities = serde_json::from_value(serde_json::json!({
+        "multitouch_slots": 0,
+        "hid_keyboard": true,
+        "gamepad": false,
+        "relative_mouse": true,
+        "cursor_shape_sync": true
+    }))
+    .expect("legacy InputCapabilities decode");
+    assert_eq!(legacy.virtual_gamepad_slots, 0);
+    assert_eq!(legacy.gamepad_backend, None);
+
+    let vigem_missing = InputCapabilities {
+        multitouch_slots: 0,
+        hid_keyboard: true,
+        gamepad: false,
+        relative_mouse: true,
+        cursor_shape_sync: true,
+        trackpad_gestures: true,
+        virtual_gamepad_slots: 0,
+        gamepad_backend: Some("vigem_missing".to_owned()),
+        ext: KrpExtBag::new(),
+    };
+    let roundtrip: InputCapabilities =
+        serde_json::from_str(&serde_json::to_string(&vigem_missing).unwrap()).unwrap();
+    assert_eq!(roundtrip, vigem_missing);
+
+    let prompt_req = KrpRpcRequest::PromptGamepadDriverInstall {
+        controller_name: Some("Xbox Wireless Controller".to_owned()),
+    };
+    let prompt_req_rt: KrpRpcRequest =
+        serde_json::from_str(&serde_json::to_string(&prompt_req).unwrap()).unwrap();
+    match prompt_req_rt {
+        KrpRpcRequest::PromptGamepadDriverInstall { controller_name } => {
+            assert_eq!(controller_name.as_deref(), Some("Xbox Wireless Controller"));
+        }
+        other => panic!("unexpected rpc variant: {other:?}"),
+    }
+    let prompt_res = KrpRpcMessage::GamepadDriverInstallPromptResult {
+        status: "prompted".to_owned(),
+        driver_ready: false,
+        backend: "vigem_missing".to_owned(),
+        detail: "prompt shown".to_owned(),
+    };
+    let prompt_res_rt: KrpRpcMessage =
+        serde_json::from_str(&serde_json::to_string(&prompt_res).unwrap()).unwrap();
+    match prompt_res_rt {
+        KrpRpcMessage::GamepadDriverInstallPromptResult {
+            status,
+            driver_ready,
+            backend,
+            ..
+        } => {
+            assert_eq!(status, "prompted");
+            assert!(!driver_ready);
+            assert_eq!(backend, "vigem_missing");
+        }
+        other => panic!("unexpected rpc reply variant: {other:?}"),
+    }
 }
 
 #[test]
