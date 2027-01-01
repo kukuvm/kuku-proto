@@ -1881,6 +1881,12 @@ pub struct MeshNodeSummary {
 /// never falsely classify as `SameLan` while keeping 100% wire & IPC ABI compatibility.
 pub const EXT_KEY_PRIMARY_LAN_GW_HASH32: &str = "primary_lan_gw_hash32";
 
+/// Monotonic epoch-ms timestamp stored inside `MeshNodeSummary.ext` (`#[serde(flatten)]`) when
+/// a device's canonical `display_name` has been explicitly renamed via Cloud API / Control Center,
+/// allowing controlled hosts and all clients to converge to the authoritative global name with
+/// zero wire or IPC ABI breakage.
+pub const EXT_KEY_DISPLAY_NAME_UPDATED_AT_MS: &str = "display_name_updated_at_ms";
+
 impl MeshDeviceRegistration {
     pub fn primary_lan_gw_hash32(&self) -> Option<u32> {
         self.ext
@@ -1918,6 +1924,26 @@ impl MeshNodeSummary {
             .and_then(|v| v.as_u64())
             .and_then(|n| u32::try_from(n).ok())
             .filter(|&h| h != 0)
+    }
+
+    /// Returns the authoritative global device rename timestamp (epoch ms), or `0` if unset.
+    pub fn display_name_updated_at_ms(&self) -> u64 {
+        self.ext
+            .get(EXT_KEY_DISPLAY_NAME_UPDATED_AT_MS)
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+    }
+
+    /// Records the authoritative global device rename timestamp in `ext`.
+    pub fn set_display_name_updated_at_ms(&mut self, updated_at_ms: u64) {
+        if updated_at_ms > 0 {
+            let _ = self.ext.insert_checked(
+                EXT_KEY_DISPLAY_NAME_UPDATED_AT_MS,
+                serde_json::Value::from(updated_at_ms),
+            );
+        } else {
+            self.ext.remove(EXT_KEY_DISPLAY_NAME_UPDATED_AT_MS);
+        }
     }
 }
 
@@ -2652,6 +2678,19 @@ pub fn resolve_control_center_origin_for_product(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloudRemoteDeviceSignOutRequest {
     pub caller_platform: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRenameMeshDeviceRequest {
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudRenameMeshDeviceResponse {
+    pub device_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
